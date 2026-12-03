@@ -14,23 +14,22 @@ import { useToast } from '../components/Toast';
 
 export function QrInvite({ code }: { code: string }): React.JSX.Element {
   const toast = useToast();
-  const [svg, setSvg] = useState('');
+  const [dataUrl, setDataUrl] = useState('');
   const url = joinUrl(code);
 
   useEffect(() => {
     let cancelled = false;
-    QRCode.toString(url, {
-      type: 'svg',
+    QRCode.toDataURL(url, {
       errorCorrectionLevel: 'M',
       margin: 1,
       width: 220,
       color: { dark: '#1f1b16', light: '#fbf7f0' },
     })
-      .then((s) => {
-        if (!cancelled) setSvg(s);
+      .then((src) => {
+        if (!cancelled) setDataUrl(src);
       })
       .catch(() => {
-        if (!cancelled) setSvg('');
+        if (!cancelled) setDataUrl('');
       });
     return () => {
       cancelled = true;
@@ -38,21 +37,23 @@ export function QrInvite({ code }: { code: string }): React.JSX.Element {
   }, [url]);
 
   const share = async () => {
-    try {
-      if (navigator.share) {
-        await navigator.share({ title: '将棋盤チェス', text: 'このQRから対戦に参加してください', url });
+    if (navigator.share) {
+      try {
+        await navigator.share({
+          title: '将棋盤チェス',
+          text: 'このQRから対戦に参加してください',
+          url,
+        });
         return;
+      } catch (e) {
+        if ((e as DOMException)?.name === 'AbortError') return;
       }
-      throw new Error('share unavailable');
-    } catch (e) {
-      if ((e as Error).message === 'share unavailable') {
-        try {
-          await navigator.clipboard.writeText(url);
-          toast.ok('リンクをコピーしました');
-        } catch {
-          toast.error('リンクをコピーできませんでした');
-        }
-      }
+    }
+    try {
+      await navigator.clipboard.writeText(url);
+      toast.ok('リンクをコピーしました');
+    } catch {
+      toast.error('リンクをコピーできませんでした');
     }
   };
 
@@ -68,9 +69,15 @@ export function QrInvite({ code }: { code: string }): React.JSX.Element {
   return (
     <div className="qr-panel">
       <div className="qr-panel__frame">
-        {svg ? (
-          // eslint-disable-next-line react/no-danger
-          <div className="qr-panel__svg" dangerouslySetInnerHTML={{ __html: svg }} />
+        {dataUrl ? (
+          <img
+            className="qr-panel__svg"
+            src={dataUrl}
+            alt="対戦参加用QRコード"
+            width={220}
+            height={220}
+            style={{ display: 'block' }}
+          />
         ) : (
           <div className="qr-panel__placeholder">QRを生成しています</div>
         )}

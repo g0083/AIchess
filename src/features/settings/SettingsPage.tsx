@@ -5,7 +5,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { Dialog, Field, Icon, ICONS, Segmented, Switch } from '../../components/ui';
-import { useSettings, sanitizeName, playerName, type ThemeId } from '../../store/settings';
+import { InstallCard } from '../../components/InstallCard';
+import { useSettings, sanitizeName, type ThemeId } from '../../store/settings';
 import { useProgress } from '../../store/progress';
 import { useArchive } from '../../store/archive';
 import { getPublicOrigin, setPublicOriginOverride, getPublicOriginOverride } from '../../config/site';
@@ -17,9 +18,11 @@ export function SettingsPage(): React.JSX.Element {
   const toast = useToast();
   const s = useSettings();
   const hydrateProgress = useProgress((p) => p.hydrate);
+  const resetProgress = useProgress((p) => p.reset);
   const clearArchive = useArchive((a) => a.clear);
   const games = useArchive((a) => a.games);
 
+  const [nameInput, setNameInput] = useState(s.displayName);
   const [origin, setOrigin] = useState(getPublicOriginOverride());
   const [confirmReset, setConfirmReset] = useState(false);
   const [fullOpen, setFullOpen] = useState(params.get('engine') === 'full');
@@ -27,6 +30,16 @@ export function SettingsPage(): React.JSX.Element {
   useEffect(() => {
     void hydrateProgress();
   }, [hydrateProgress]);
+
+  useEffect(() => {
+    setNameInput(s.displayName);
+  }, [s.displayName]);
+
+  const commitName = () => {
+    const cleaned = sanitizeName(nameInput);
+    setNameInput(cleaned);
+    s.set('displayName', cleaned);
+  };
 
   return (
     <div className="page page--narrow">
@@ -43,9 +56,17 @@ export function SettingsPage(): React.JSX.Element {
         <Field label="あなたの名前" hint="P2P対戦の相手の画面に表示されます。24文字まで。">
           <input
             className="input"
-            value={playerName(s.displayName)}
+            value={nameInput}
+            placeholder="ゲスト"
             maxLength={24}
-            onChange={(e) => s.set('displayName', sanitizeName(e.target.value))}
+            onChange={(e) => setNameInput(e.target.value.slice(0, 24))}
+            onBlur={commitName}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                commitName();
+                e.currentTarget.blur();
+              }
+            }}
           />
         </Field>
       </section>
@@ -166,6 +187,10 @@ export function SettingsPage(): React.JSX.Element {
         </div>
       </section>
 
+      <div style={{ marginBottom: 'var(--sp-4)' }}>
+        <InstallCard />
+      </div>
+
       <section className="card card--pad">
         <h2 className="card__title">データ</h2>
         <div className="kv">
@@ -179,7 +204,8 @@ export function SettingsPage(): React.JSX.Element {
           </button>
         </div>
       </section>
-<FullEngineDialog
+
+      <FullEngineDialog
         open={fullOpen}
         onClose={() => setFullOpen(false)}
         ready={s.fullEngineReady}
@@ -197,9 +223,12 @@ export function SettingsPage(): React.JSX.Element {
             </button>
             <button
               className="btn btn--danger"
-              onClick={() => {
+              onClick={async () => {
                 s.reset();
                 clearArchive();
+                await resetProgress();
+                setPublicOriginOverride('');
+                setOrigin('');
                 setConfirmReset(false);
                 toast.ok('初期化しました');
               }}
@@ -237,6 +266,10 @@ function FullEngineDialog({
     const ctrl = new AbortController();
     abort.current = ctrl;
     try {
+      const jsRes = await fetch(engineUrl('full', 'js'), { signal: ctrl.signal });
+      if (!jsRes.ok) throw new Error(`HTTP ${jsRes.status}`);
+      await jsRes.arrayBuffer();
+
       const res = await fetch(engineUrl('full', 'wasm'), { signal: ctrl.signal });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const total = Number(res.headers.get('content-length') ?? 0);
@@ -254,6 +287,7 @@ function FullEngineDialog({
       onReady();
       toast.ok('フル版を追加しました');
     } catch (e) {
+      if ((e as Error).name === 'AbortError') return;
       toast.error(`ダウンロードに失敗しました: ${(e as Error).message}`);
     } finally {
       setBusy(false);
@@ -270,13 +304,16 @@ function FullEngineDialog({
       {ready ? <p className="ok-text">フル版はすでに追加されています。</p> : null}
       {busy ? (
         <div className="progress" style={{ marginTop: 'var(--sp-3)' }}>
-          <div className="progress__bar progress__bar--brass" style={{ width: `${pct || 3}%` }} />
+          <div
+            className="progress__bar progress__bar--brass"
+            style={{ width: `${pct < 0 ? 100 : Math.max(3, pct)}%` }}
+          />
         </div>
       ) : null}
       <div className="board-tools">
         <button className="btn btn--primary" onClick={() => void download()} disabled={busy}>
           <Icon path={ICONS.download} size={15} />
-          {busy ? 'ダウンロード中' : 'ダウンロードする'}
+          {busy ? (pct < 0 ? 'ダウンロード中' : `ダウンロード中 (${pct}%)`) : 'ダウンロードする'}
         </button>
         {busy ? (
           <button className="btn" onClick={() => abort.current?.abort()}>

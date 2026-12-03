@@ -19,6 +19,8 @@ interface State {
   dualClock: boolean;
 }
 
+type ConfirmAction = 'resign' | 'draw' | 'exit' | null;
+
 export function LocalGamePage(): React.JSX.Element {
   const nav = useNavigate();
   const loc = useLocation();
@@ -28,6 +30,8 @@ export function LocalGamePage(): React.JSX.Element {
   const dualClock = state.dualClock ?? true;
 
   const clockPresetId = useSettings((s) => s.clockPresetId);
+  const confirmResign = useSettings((s) => s.confirmResign);
+  const autoFlip = useSettings((s) => s.autoFlip);
   const clockCfg = useMemo(() => clockById(clockPresetId), [clockPresetId]);
   const saveGame = useArchive((s) => s.save);
   const addGame = useProgress((s) => s.addGame);
@@ -35,6 +39,7 @@ export function LocalGamePage(): React.JSX.Element {
   const [orientation, setOrientation] = useState<Color>('w');
   const [finished, setFinished] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<ConfirmAction>(null);
 
   const session = useSession({
     clock: dualClock ? clockCfg : undefined,
@@ -46,6 +51,11 @@ export function LocalGamePage(): React.JSX.Element {
   useEffect(() => {
     session.clock?.start();
   }, [session.clock]);
+
+  useEffect(() => {
+    if (!autoFlip || session.result.over) return;
+    setOrientation(session.turn);
+  }, [autoFlip, session.turn, session.result.over]);
 
   useEffect(() => {
     if (!finished || saved) return;
@@ -71,6 +81,20 @@ export function LocalGamePage(): React.JSX.Element {
     });
   }, [finished, saved]);
 
+  const currentPlayerName = session.turn === 'w' ? whiteName : blackName;
+
+  const handleConfirm = () => {
+    const action = confirmAction;
+    setConfirmAction(null);
+    if (action === 'resign') {
+      session.resign();
+    } else if (action === 'draw') {
+      session.offerDraw();
+    } else if (action === 'exit') {
+      nav('/play/local');
+    }
+  };
+
   return (
     <>
       <GameView
@@ -79,6 +103,7 @@ export function LocalGamePage(): React.JSX.Element {
         onFlip={() => setOrientation((o) => (o === 'w' ? 'b' : 'w'))}
         youAre={null}
         showClocks={dualClock}
+        allowHint={false}
         white={{ name: whiteName, sub: '先手', tint: 'w' }}
         black={{ name: blackName, sub: '後手', tint: 'b' }}
         panel={
@@ -89,17 +114,47 @@ export function LocalGamePage(): React.JSX.Element {
         }
         actions={
           <div className="board-tools board-tools--wrap">
-            <button className="btn btn--sm" onClick={() => session.offerDraw()} disabled={session.result.over}>
+            <button
+              type="button"
+              className="btn btn--sm"
+              disabled={session.result.over}
+              onClick={() => {
+                if (confirmResign) {
+                  setConfirmAction('resign');
+                } else {
+                  session.resign();
+                }
+              }}
+            >
+              投了
+            </button>
+            <button
+              type="button"
+              className="btn btn--sm"
+              onClick={() => setConfirmAction('draw')}
+              disabled={session.result.over}
+            >
               引き分け
             </button>
             <button
+              type="button"
               className="btn btn--sm"
               onClick={() => session.undo()}
-              disabled={session.ply === 0}
+              disabled={session.ply === 0 || session.result.over}
             >
               1手戻す
             </button>
-            <button className="btn btn--sm" onClick={() => nav('/play/local')}>
+            <button
+              type="button"
+              className="btn btn--sm"
+              onClick={() => {
+                if (!session.result.over && session.ply > 0) {
+                  setConfirmAction('exit');
+                } else {
+                  nav('/play/local');
+                }
+              }}
+            >
               やめる
             </button>
           </div>
@@ -107,21 +162,55 @@ export function LocalGamePage(): React.JSX.Element {
       />
 
       <Dialog
+        open={confirmAction !== null}
+        title={
+          confirmAction === 'resign'
+            ? '投了の確認'
+            : confirmAction === 'draw'
+              ? '引き分けの確認'
+              : '対局を終了しますか？'
+        }
+        onClose={() => setConfirmAction(null)}
+        footer={
+          <>
+            <button type="button" className="btn" onClick={() => setConfirmAction(null)}>
+              キャンセル
+            </button>
+            <button type="button" className="btn btn--primary" onClick={handleConfirm}>
+              {confirmAction === 'resign'
+                ? '投了する'
+                : confirmAction === 'draw'
+                  ? '引き分けにする'
+                  : 'やめる'}
+            </button>
+          </>
+        }
+      >
+        <p style={{ margin: 0 }}>
+          {confirmAction === 'resign'
+            ? `${currentPlayerName}が投了します。よろしいですか？`
+            : confirmAction === 'draw'
+              ? '両者の合意で引き分けとして対局を終了しますか？'
+              : '現在の対局は保存されません。設定画面に戻りますか？'}
+        </p>
+      </Dialog>
+
+      <Dialog
         open={finished}
         title="対局終了"
         onClose={() => setFinished(false)}
         footer={
           <>
-            <button className="btn" onClick={() => nav('/play/local')}>
+            <button type="button" className="btn" onClick={() => nav('/play/local')}>
               設定に戻る
             </button>
             <button
+              type="button"
               className="btn btn--primary"
               onClick={() => {
-                session.reset();
-                session.clock?.start();
                 setFinished(false);
                 setSaved(false);
+                session.reset();
               }}
             >
               もう一度

@@ -68,6 +68,7 @@ export class Clock {
   readonly cfg: ClockConfig;
   private state: Record<'w' | 'b', SideClockState>;
   private running: 'w' | 'b' | null = null;
+  private pausedSide: 'w' | 'b' | null = null;
   private since: number | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private onTick: (() => void) | null = null;
@@ -79,14 +80,47 @@ export class Clock {
   }
 
   start(): void {
-    this.running = this.running ?? 'w';
+    this.running = this.running ?? this.pausedSide ?? 'w';
+    this.pausedSide = null;
     this.since = this.cfg.mode === 'untimed' ? null : performance.now();
-    if (this.timer === null) this.timer = setInterval(() => this.onTick?.(), 100);
+    if (this.timer === null) {
+      this.timer = setInterval(() => {
+        this.bank();
+        this.onTick?.();
+      }, 100);
+    }
+  }
+
+  /** Pauses the clock while remembering whose turn was running. */
+  pause(): void {
+    if (this.running === null) return;
+    this.bank();
+    if (this.running !== null) {
+      this.pausedSide = this.running;
+      this.running = null;
+      this.since = null;
+    }
+  }
+
+  /** Resumes the clock for `side` (or the previously paused side). */
+  resume(side?: 'w' | 'b'): void {
+    const target = side ?? this.pausedSide ?? this.running ?? 'w';
+    if (this.state[target].flagged) return;
+    this.pausedSide = null;
+    this.running = target;
+    this.since = this.cfg.mode === 'untimed' ? null : performance.now();
+    if (this.timer === null) {
+      this.timer = setInterval(() => {
+        this.bank();
+        this.onTick?.();
+      }, 100);
+    }
   }
 
   /** Switches the running side, banking the elapsed time first. */
   turn(next: 'w' | 'b'): void {
     this.bank();
+    this.pausedSide = null;
     this.running = next;
     this.since = this.cfg.mode === 'untimed' ? null : performance.now();
   }
@@ -102,15 +136,18 @@ export class Clock {
   }
 
   /**
-   * Byo-Yomi save: spends one period and restarts the clock.
+   * Byo-Yomi save: restarts the current period without double-spending a period
+   * (bank() already consumed the expired period when setting canSave).
    * Returns false when no save was available.
    */
   save(side: 'w' | 'b'): boolean {
     const s = this.state[side];
-    if (this.cfg.mode !== 'byoyomi' || !s.canSave || s.flagged || s.periodsLeft <= 0) return false;
-    s.periodsLeft -= 1;
+    if (this.cfg.mode !== 'byoyomi' || !s.canSave || s.flagged) return false;
     s.remaining = this.cfg.periodMs;
     s.canSave = false;
+    if (this.running === side) {
+      this.since = performance.now();
+    }
     return true;
   }
 
@@ -151,6 +188,7 @@ export class Clock {
     s.remaining = 0;
     s.flagged = true;
     this.running = null;
+    this.pausedSide = null;
     this.since = null;
     this.onFlag?.(side);
   }
@@ -158,6 +196,7 @@ export class Clock {
   stop(): void {
     this.bank();
     this.running = null;
+    this.pausedSide = null;
     this.since = null;
   }
 

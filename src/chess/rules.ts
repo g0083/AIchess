@@ -83,26 +83,12 @@ export class Rules {
     return this.chess.inCheck();
   }
 
-  /** Whether White still has the right to castle kingside/queenside. */
+  /** Whether the given side still has the right to castle kingside/queenside. */
   canCastle(color: Color): { king: boolean; queen: boolean } {
-    const moves = this.chess.moves({ verbose: true });
-    const back = color === 'w' ? '1' : '8';
-    const kingFrom = `e${back}`;
-    const rookFrom = color === 'w' ? 'h1' : 'h8';
-    const rookQueen = color === 'w' ? 'a1' : 'a8';
-    const kingSide = moves.some(
-      (m) => m.from === kingFrom && m.to === `g${back}` && m.flags.includes('k'),
-    );
-    const queenSide = moves.some(
-      (m) => m.from === kingFrom && m.to === `c${back}` && m.flags.includes('q'),
-    );
-    const rookExists = (from: string) => {
-      const p = this.chess.get(from as never);
-      return p?.type === 'r' && p.color === color;
-    };
+    const rights = this.chess.getCastlingRights(color);
     return {
-      king: kingSide && rookExists(rookFrom),
-      queen: queenSide && rookExists(rookQueen),
+      king: rights.k,
+      queen: rights.q,
     };
   }
 
@@ -217,6 +203,18 @@ export const PIECE_JA: Record<PieceSymbol, string> = {
   p: 'ポーン',
 };
 
+/** Returns true if `color` still has enough material to deliver checkmate. */
+export function hasMatingMaterial(chess: Chess, color: Color): boolean {
+  let minors = 0;
+  for (const row of chess.board()) {
+    for (const sq of row) {
+      if (!sq || sq.color !== color) continue;
+      if (sq.type === 'p' || sq.type === 'r' || sq.type === 'q') return true;
+      if (sq.type === 'b' || sq.type === 'n') minors += 1;
+    }
+  }
+  return minors >= 2;
+}
 
 /**
  * Result of a position, with a Japanese reason.
@@ -228,7 +226,11 @@ export function positionResult(
   agreed?: { draw?: boolean; resignedBy?: Color; timeoutBy?: Color },
 ): ResultInfo {
   if (agreed?.timeoutBy) {
-    return { over: true, reason: '時間切れ', winner: other(agreed.timeoutBy) };
+    const winner = other(agreed.timeoutBy);
+    if (!hasMatingMaterial(chess, winner)) {
+      return { over: true, reason: '時間切れ（決着不能）' };
+    }
+    return { over: true, reason: '時間切れ', winner };
   }
   if (agreed?.resignedBy) {
     return { over: true, reason: '投了', winner: other(agreed.resignedBy) };
@@ -237,10 +239,10 @@ export function positionResult(
   if (chess.isCheckmate()) {
     return { over: true, reason: 'チェックメイト', winner: other(chess.turn()) };
   }
-  if (chess.isStalemate()) return { over: true, reason: 'ステイルメイト', agreed: true };
-  if (chess.isInsufficientMaterial()) return { over: true, reason: '決着不能', agreed: true };
-  if (chess.isThreefoldRepetition())
-    return { over: true, reason: '三回同一局面', agreed: true };
-  if (chess.isDraw()) return { over: true, reason: '50手ルール', agreed: true };
+  if (chess.isStalemate()) return { over: true, reason: 'ステイルメイト' };
+  if (chess.isInsufficientMaterial()) return { over: true, reason: '決着不能' };
+  if (chess.isThreefoldRepetition()) return { over: true, reason: '三回同一局面' };
+  if (chess.isDrawByFiftyMoves()) return { over: true, reason: '50手ルール' };
+  if (chess.isDraw()) return { over: true, reason: '引き分け' };
   return { over: false };
 }

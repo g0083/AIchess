@@ -9,9 +9,26 @@ import { GLOSSARY, GLOSSARY_CATEGORIES, type GlossCategory } from '../../content
 import { PUZZLES } from '../../content/puzzles';
 import { OPENINGS, FAMILY_LABELS, type OpeningFamily } from '../../content/openings';
 import { Chess } from 'chess.js';
-import { useProgress, dueCards } from '../../store/progress';
+import { useProgress, dueCards, todayKey } from '../../store/progress';
 import { PuzzBoard } from './PuzzBoard';
 import { LessonPlayer } from './LessonPlayer';
+
+const DIFFICULTY_LABELS: Record<1 | 2 | 3, string> = {
+  1: '初級',
+  2: '中級',
+  3: '上級',
+};
+
+function seededShuffle<T>(items: readonly T[], seed: number): T[] {
+  const arr = [...items];
+  let s = seed >>> 0;
+  for (let i = arr.length - 1; i > 0; i--) {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    const j = s % (i + 1);
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
 
 export function LearnHomePage(): React.JSX.Element {
   return (
@@ -147,7 +164,7 @@ function LessonRoute(): React.JSX.Element {
   const { id } = useParams();
   const lesson = LESSONS.find((l) => l.id === id);
   if (!lesson) return <NotFound />;
-  return <LessonPlayer lesson={lesson} />;
+  return <LessonPlayer key={lesson.id} lesson={lesson} />;
 }
 
 function NotFound(): React.JSX.Element {
@@ -166,13 +183,29 @@ function PuzzlesRoute({ daily = false }: { daily?: boolean }): React.JSX.Element
   const rating = useProgress((s) => s.puzzleRating);
   const due = useMemo(() => dueCards(cards).length, [cards]);
 
-  // The daily set is chosen from the date so every player gets the same one.
+  // Daily set: deterministic shuffle by local date (10 puzzles).
+  // Regular set: overdue SRS cards first, then unseen, then future cards.
   const list = useMemo(() => {
-    if (!daily || PUZZLES.length === 0) return PUZZLES;
-    const seed = Number(new Date().toISOString().slice(0, 10).replace(/-/g, ''));
-    return [...PUZZLES].sort(
-      (a, b) => (a.id.charCodeAt(2) + seed) % 7 - (b.id.charCodeAt(2) + seed) % 7,
-    );
+    if (PUZZLES.length === 0) return [];
+    if (daily) {
+      const seed = Number(todayKey().replace(/-/g, ''));
+      return seededShuffle(PUZZLES, seed).slice(0, 10);
+    }
+    const now = Date.now();
+    const currentCards = useProgress.getState().cards;
+    return [...PUZZLES].sort((a, b) => {
+      const ca = currentCards[a.id];
+      const cb = currentCards[b.id];
+      const aDue = ca ? ca.due <= now : false;
+      const bDue = cb ? cb.due <= now : false;
+      if (aDue && bDue) return ca.due - cb.due;
+      if (aDue) return -1;
+      if (bDue) return 1;
+      if (!ca && cb) return -1;
+      if (ca && !cb) return 1;
+      if (!ca && !cb) return a.rating - b.rating;
+      return ca.due - cb.due;
+    });
   }, [daily]);
 
   return (
@@ -191,7 +224,7 @@ function PuzzlesRoute({ daily = false }: { daily?: boolean }): React.JSX.Element
           </Link>
         </div>
       ) : (
-        <PuzzBoard puzzles={list} daily={daily} />
+        <PuzzBoard key={daily ? 'daily' : 'all'} puzzles={list} daily={daily} />
       )}
     </div>
   );
@@ -349,7 +382,7 @@ function OpeningsPage(): React.JSX.Element {
         <section className="card card--pad">
           <div className="class-card__head">
             <h2 className="class-card__title">{selected.name}</h2>
-            <span className="badge badge--brass">難易度 {'★'.repeat(selected.difficulty)}</span>
+            <span className="badge badge--brass">難易度: {DIFFICULTY_LABELS[selected.difficulty]}</span>
           </div>
           <p className="dim mono" style={{ fontSize: '0.8rem', margin: '2px 0 8px' }}>
             {selected.en} ({FAMILY_LABELS[selected.family]})
@@ -417,4 +450,3 @@ function OpeningsPage(): React.JSX.Element {
     </div>
   );
 }
-

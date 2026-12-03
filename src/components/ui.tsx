@@ -2,7 +2,7 @@
  * Small shared UI pieces. Every label here is Japanese.
  * Icons are drawn as SVG paths - no emoji anywhere in the product.
  */
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useEffect, useId, useRef, type ReactNode } from 'react';
 
 export function Icon({ path, size = 20 }: { path: string; size?: number }): React.JSX.Element {
   return (
@@ -114,7 +114,7 @@ export function Slider({
   suffix?: string;
   onChange: (v: number) => void;
 }): React.JSX.Element {
-  const id = `slider-${label}`;
+  const id = useId();
   return (
     <div className="field">
       <label className="field__label" htmlFor={id}>
@@ -183,36 +183,46 @@ export function Dialog({
   wide?: boolean;
 }): React.JSX.Element | null {
   const ref = useRef<HTMLDivElement | null>(null);
+  const titleId = useId();
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!open) return;
+    const prevFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') onCloseRef.current();
     };
     document.addEventListener('keydown', onKey);
     ref.current?.focus();
-    return () => document.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      prevFocus?.focus();
+    };
+  }, [open]);
 
   if (!open) return null;
   return (
     <div
       className="dialog-backdrop"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget) onCloseRef.current();
       }}
     >
       <div
         className="dialog"
         role="dialog"
         aria-modal="true"
-        aria-label={title}
+        aria-labelledby={titleId}
         tabIndex={-1}
         ref={ref}
         style={wide ? { width: 'min(880px, 100%)' } : undefined}
       >
         <div className="dialog__head">
-          <h2 className="dialog__title">{title}</h2>
+          <h2 id={titleId} className="dialog__title">
+            {title}
+          </h2>
           <button className="btn btn--ghost btn--icon" onClick={onClose} aria-label="閉じる">
             <Icon path={ICONS.close} size={18} />
           </button>
@@ -223,4 +233,3 @@ export function Dialog({
     </div>
   );
 }
-

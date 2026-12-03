@@ -2,7 +2,7 @@
  * The lesson player: prose, a board task the learner must perform, and a quiz.
  * Text is Japanese; identifiers are ASCII.
  */
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Chess } from 'chess.js';
 import { Board } from '../../components/Board';
@@ -13,12 +13,21 @@ import type { Color } from '../../chess/rules';
 
 type Phase = 'read' | 'task' | 'quiz' | 'done';
 
+function sideToMove(fen?: string): Color {
+  if (!fen) return 'w';
+  try {
+    return new Chess(fen).turn();
+  } catch {
+    return 'w';
+  }
+}
+
 export function LessonPlayer({ lesson }: { lesson: Lesson }): React.JSX.Element {
   const nav = useNavigate();
   const markLesson = useProgress((s) => s.markLesson);
   const [phase, setPhase] = useState<Phase>('read');
   const [page, setPage] = useState(0);
-  const [orientation, setOrientation] = useState<Color>('w');
+  const [orientation, setOrientation] = useState<Color>(() => sideToMove(lesson.task?.fen));
 
   const task = lesson.task;
   const quiz = lesson.quiz ?? [];
@@ -27,6 +36,16 @@ export function LessonPlayer({ lesson }: { lesson: Lesson }): React.JSX.Element 
   const [taskWrong, setTaskWrong] = useState(false);
   const [qIndex, setQIndex] = useState(0);
   const [qPicked, setQPicked] = useState<number | null>(null);
+
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearTimer = () => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  };
+
+  useEffect(() => () => clearTimer(), []);
 
   const turn = useMemo(() => {
     try {
@@ -100,9 +119,13 @@ export function LessonPlayer({ lesson }: { lesson: Lesson }): React.JSX.Element 
             ) : (
               <button
                 className="btn btn--sm btn--primary"
-                onClick={() => setPhase(task ? 'task' : 'quiz')}
+                onClick={() => {
+                  if (task) setPhase('task');
+                  else if (quiz.length > 0) setPhase('quiz');
+                  else complete();
+                }}
               >
-                {task ? '練習へ' : '確認問題へ'}
+                {task ? '練習へ' : quiz.length > 0 ? '確認問題へ' : '完了する'}
               </button>
             )}
           </div>
@@ -134,21 +157,26 @@ export function LessonPlayer({ lesson }: { lesson: Lesson }): React.JSX.Element 
               orientation={orientation}
               dests={dests}
               viewOnly={taskDone}
-              onMove={(from, to) => {
+              onMove={(from, to, promo) => {
                 const c = new Chess(taskFen);
-                const legal = c.moves({ verbose: true }).find((m) => m.from === from && m.to === to);
-                if (!legal) return;
+                const candidates = c.moves({ verbose: true }).filter((m) => m.from === from && m.to === to);
+                if (candidates.length === 0) return;
+                const legal =
+                  (promo ? candidates.find((m) => m.promotion === promo) : undefined) ?? candidates[0];
                 const mv = c.move({ from, to, promotion: legal.promotion });
                 if (!mv) return;
+                clearTimer();
                 if (task.accept.includes(mv.san)) {
                   setTaskFen(c.fen());
+                  setTaskWrong(false);
                   setTaskDone(true);
                 } else {
                   // Show the attempt briefly, then snap back.
                   const base = task.fen;
                   setTaskFen(c.fen());
                   setTaskWrong(true);
-                  setTimeout(() => {
+                  timerRef.current = setTimeout(() => {
+                    timerRef.current = null;
                     setTaskFen(base);
                     setTaskWrong(false);
                   }, 450);
@@ -167,6 +195,7 @@ export function LessonPlayer({ lesson }: { lesson: Lesson }): React.JSX.Element 
             <button
               className="btn btn--sm"
               onClick={() => {
+                clearTimer();
                 setTaskFen(task.fen);
                 setTaskWrong(false);
               }}
@@ -196,11 +225,14 @@ export function LessonPlayer({ lesson }: { lesson: Lesson }): React.JSX.Element 
                   >
                     {c}
                   </button>
-                  {qPicked !== null && (picked || right) ? (
-                    <p
-                      className={right ? 'ok-text' : 'error-text'}
-                      style={{ marginTop: 4, marginBottom: 0 }}
-                    >
+                  {qPicked !== null && picked && !right ? (
+                    <p className="error-text" style={{ marginTop: 4, marginBottom: 0 }}>
+                      不正解です。
+                    </p>
+                  ) : null}
+                  {qPicked !== null && right ? (
+                    <p className="ok-text" style={{ marginTop: 4, marginBottom: 0 }}>
+                      {picked ? '正解です。' : '正解: '}
                       {question.explain}
                     </p>
                   ) : null}

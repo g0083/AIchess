@@ -3,7 +3,8 @@
  */
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
-import { Icon, ICONS, Segmented } from '../../components/ui';
+import { Dialog, Icon, ICONS, Segmented } from '../../components/ui';
+import { useToast } from '../../components/Toast';
 import { useProgress, solvedToday } from '../../store/progress';
 import { useArchive } from '../../store/archive';
 import { ACHIEVEMENTS } from '../../content/achievements';
@@ -13,7 +14,7 @@ type Tab = 'stats' | 'awards' | 'archive';
 
 export function MetaPage(): React.JSX.Element {
   const loc = useLocation();
-  const initialTab = (loc.state as { tab?: Tab })?.tab ?? 'stats';
+  const initialTab = (loc.state as { tab?: Tab } | null)?.tab ?? 'stats';
   const [tab, setTab] = useState<Tab>(initialTab);
   const name = useSettings((s) => s.displayName);
   const me = playerName(name);
@@ -21,6 +22,11 @@ export function MetaPage(): React.JSX.Element {
   const games = useArchive((a) => a.games);
   const hydrateProgress = useProgress((p) => p.hydrate);
   const hydrateArchive = useArchive((a) => a.hydrate);
+
+  useEffect(() => {
+    const next = (loc.state as { tab?: Tab } | null)?.tab;
+    if (next) setTab(next);
+  }, [loc.state]);
 
   useEffect(() => {
     void hydrateProgress();
@@ -127,11 +133,14 @@ export function MetaPage(): React.JSX.Element {
     </div>
   );
 }
+
 function ArchiveList(): React.JSX.Element {
+  const toast = useToast();
   const games = useArchive((a) => a.games);
   const toggleFavourite = useArchive((a) => a.toggleFavourite);
   const remove = useArchive((a) => a.remove);
   const [q, setQ] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const list = useMemo(
     () =>
@@ -177,19 +186,28 @@ function ArchiveList(): React.JSX.Element {
               {g.moves.length > 18 ? ' …' : ''}
             </p>
             <div className="board-tools">
-              <button className="btn btn--sm" onClick={() => toggleFavourite(g.id)}>
-                {g.favourite ? '★' : '☆'}
+              <button
+                className={`btn btn--sm${g.favourite ? ' btn--primary' : ''}`}
+                onClick={() => toggleFavourite(g.id)}
+                aria-pressed={!!g.favourite}
+              >
+                {g.favourite ? 'お気に入り済み' : 'お気に入り'}
               </button>
               <button
                 className="btn btn--sm"
-                onClick={() => {
-                  void navigator.clipboard?.writeText(g.pgn);
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(g.pgn);
+                    toast.ok('PGNをコピーしました');
+                  } catch {
+                    toast.error('コピーに失敗しました');
+                  }
                 }}
               >
                 <Icon path={ICONS.copy} size={15} />
                 PGNをコピー
               </button>
-              <button className="btn btn--sm btn--danger" onClick={() => remove(g.id)}>
+              <button className="btn btn--sm btn--danger" onClick={() => setConfirmDeleteId(g.id)}>
                 <Icon path={ICONS.trash} size={15} />
                 削除
               </button>
@@ -198,6 +216,33 @@ function ArchiveList(): React.JSX.Element {
         ))}
         {list.length === 0 ? <li className="empty">該当なし</li> : null}
       </ul>
+
+      <Dialog
+        open={confirmDeleteId !== null}
+        title="棋譜を削除しますか？"
+        onClose={() => setConfirmDeleteId(null)}
+        footer={
+          <>
+            <button className="btn" onClick={() => setConfirmDeleteId(null)}>
+              やめる
+            </button>
+            <button
+              className="btn btn--danger"
+              onClick={() => {
+                if (confirmDeleteId !== null) {
+                  remove(confirmDeleteId);
+                  toast.ok('棋譜を削除しました');
+                }
+                setConfirmDeleteId(null);
+              }}
+            >
+              削除する
+            </button>
+          </>
+        }
+      >
+        <p>この棋譜を削除します。この操作は取り消せません。</p>
+      </Dialog>
     </div>
   );
 }

@@ -6,11 +6,12 @@
  *   1. localStorage override set by the user in Settings
  *   2. window.__APP_CONFIG__.publicOrigin  (public/app-config.json on the server)
  *   3. import.meta.env.VITE_PUBLIC_ORIGIN  (build-time .env)
- *   4. window.location.origin                (always correct as a last resort)
+ *   4. window.location.origin + BASE_URL   (always correct as a last resort)
  *
  * This is what lets the deployment URL be decided *after* the app is built:
  * edit app-config.json on the server, and the QR codes start using it.
  */
+import { normaliseRoomCode } from '../p2p/roomCodes';
 
 const LS_KEY = 'chess.publicOrigin';
 
@@ -71,7 +72,11 @@ export function getPublicOrigin(): string {
   if (fromFile) return fromFile;
   const fromEnv = normalizeOrigin(import.meta.env.VITE_PUBLIC_ORIGIN ?? '');
   if (fromEnv) return fromEnv;
-  return normalizeOrigin(globalThis.location?.origin ?? '');
+  const origin = normalizeOrigin(globalThis.location?.origin ?? '');
+  if (!origin) return '';
+  const base = import.meta.env.BASE_URL ?? '/';
+  const sub = base.startsWith('/') ? base.replace(/\/+$/, '') : '';
+  return normalizeOrigin(`${origin}${sub}`);
 }
 
 export function setPublicOriginOverride(v: string | null): void {
@@ -98,12 +103,10 @@ export function isConfiguredOrigin(): boolean {
 }
 
 /**
- * The shareable join URL for a room.
- * Query parameters come before the hash so this is a plain, server-independent
- * URL that any static host serves correctly.
+ * The shareable join URL for a room, formatted for HashRouter.
  */
 export function joinUrl(roomCode: string): string {
-  return `${getPublicOrigin()}/?room=${encodeURIComponent(roomCode)}&join=1#p2p`;
+  return `${getPublicOrigin()}/#/play/online?room=${encodeURIComponent(roomCode)}`;
 }
 
 /** Pull a room code out of a URL, a pasted code, or arbitrary scanned text. */
@@ -112,27 +115,30 @@ export function parseRoomInput(raw: string): string | null {
   if (!s) return null;
 
   // A URL: prefer the explicit query parameter, then the hash.
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s) || s.startsWith('/')) {
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s) || s.startsWith('/') || s.startsWith('#')) {
     try {
-      // Only an absolute URL needs a base; relative input is fine without one.
-      const base = typeof window === 'undefined' ? undefined : window.location.href;
-      const u = base ? new URL(s, base) : new URL(s);
+      const base = typeof window === 'undefined' ? 'https://localhost/' : window.location.href;
+      const u = new URL(s, base);
       const fromQuery = u.searchParams.get('room');
-      if (fromQuery) return fromQuery.toUpperCase();
-      const fromHash = u.hash.match(/room=([A-Za-z0-9-]+)/);
-      if (fromHash?.[1]) return fromHash[1].toUpperCase();
+      if (fromQuery) return normaliseRoomCode(fromQuery);
+      const hashQueryIndex = u.hash.indexOf('?');
+      if (hashQueryIndex >= 0) {
+        const hashParams = new URLSearchParams(u.hash.slice(hashQueryIndex + 1));
+        const fromHashParam = hashParams.get('room');
+        if (fromHashParam) return normaliseRoomCode(fromHashParam);
+      }
+      const fromHash = u.hash.match(/room=([A-Za-z0-9-]+)/i);
+      if (fromHash?.[1]) return normaliseRoomCode(fromHash[1]);
     } catch {
       /* not a parsable URL */
     }
+    return null;
   }
 
   // A bare code. Deliberately strict so a URL that slipped through above
   // cannot match its own scheme ("HTTPS" is not a room code).
-  const direct = s.match(/^ROOM-([2-9A-HJ-NP-Z-]{8,20})$/i);
-  if (direct) {
-    const body = direct[1].replace(/-/g, '').toUpperCase();
-    if (/^[2-9A-HJ-NP-Z]{8}$/.test(body)) return body;
+  if (/^ROOM-[2-9A-HJ-NP-Z-]{4,20}$/i.test(s) || /^[2-9A-HJ-NP-Z]{8}$/i.test(s)) {
+    return normaliseRoomCode(s);
   }
-  if (/^[2-9A-HJ-NP-Z]{8}$/.test(s)) return s.toUpperCase();
   return null;
 }

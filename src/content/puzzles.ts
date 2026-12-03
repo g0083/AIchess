@@ -26,6 +26,8 @@ export interface Puzzle {
   fen: string;
   /** The player's moves, in SAN. */
   solution: string[];
+  /** Alternative valid first-move solutions, in SAN. */
+  altSolutions?: string[];
   themes: ThemeId[];
   /** Estimated difficulty, used to build the rating bands. */
   rating: number;
@@ -132,13 +134,13 @@ export const PUZZLES: Puzzle[] = [
   },
   {
     id: 'p008',
-    fen: '4k3/3q4/8/4N3/8/8/4PPPP/4R1K1 w - - 0 1',
-    solution: ['Nxd7'],
+    fen: '4k3/3q4/8/4N3/8/8/5PPP/4R1K1 w - - 0 1',
+    solution: ['Nxd7+'],
     themes: ['discovered', 'hanging'],
     rating: 750,
     title: '発見攻撃と重要駒の奪取',
     hint: 'e1のルークの射線を塞いでいるナイトを活用しましょう。',
-    explain: 'Nxd7 で相手のクイーンを直接取り去ります。e列のルークの利きも通っています。',
+    explain: 'Nxd7+ で相手のクイーンを取りつつ、背後のe列ルークで王手をかけます。',
     detail: 'ナイトが動くことで背後のルークによる脅威が同時に発生します。',
   },
   {
@@ -200,6 +202,7 @@ export const PUZZLES: Puzzle[] = [
     id: 'p014',
     fen: '3r3k/4P1pp/8/8/8/8/8/4K3 w - - 0 1',
     solution: ['exd8=Q#'],
+    altSolutions: ['exd8=R#'],
     themes: ['mate1', 'backrank'],
     rating: 700,
     title: '昇格とバックランクの融合',
@@ -209,19 +212,20 @@ export const PUZZLES: Puzzle[] = [
   },
   {
     id: 'p015',
-    fen: 'r3kbnr/p1pppppp/8/Pp6/Q7/8/1PPPPPPP/RNB1KBNR w KQkq b6 0 1',
-    solution: ['axb6'],
+    fen: 'r3kbnr/p1p1pppp/3n4/Pp6/Q7/8/1PPPPPPP/RNB1KBNR w KQkq b6 0 1',
+    solution: ['axb6+'],
     themes: ['hanging'],
     rating: 750,
     title: 'アンパッサンの権利',
     hint: '直前に2マス進んだ敵ポーンを特殊なルールですれ違いざまに捕獲できます。',
-    explain: 'axb6 でアンパッサンが成立し、王手を防ごうとしたb5の黒ポーンを即座に捕獲します。',
+    explain: 'axb6+ でアンパッサンが成立し、王手を防ごうとしたb5の黒ポーンを捕獲して王手を継続します。',
     detail: '敵ポーンが2マス跳んだ直後の一手でのみ行使できる特別な権利です。斜線が再び開いて王手が継続します。',
   },
   {
     id: 'p016',
     fen: '3r2k1/5ppp/8/8/2b5/8/5PPP/R5K1 w - - 0 1',
     solution: ['f3'],
+    altSolutions: ['g3', 'h3', 'h4'],
     themes: ['defence', 'backrank'],
     rating: 650,
     title: 'ルフト（呼吸の穴）を作る',
@@ -233,6 +237,7 @@ export const PUZZLES: Puzzle[] = [
     id: 'p017',
     fen: '8/8/4k3/8/4K3/4P3/8/8 w - - 0 1',
     solution: ['Kd4'],
+    altSolutions: ['Kf4'],
     themes: ['endgame'],
     rating: 850,
     title: 'オポジションへの足がかり',
@@ -244,7 +249,7 @@ export const PUZZLES: Puzzle[] = [
     id: 'p018',
     fen: '3r2k1/5ppp/8/8/8/8/1Q3PPP/3R2K1 w - - 0 1',
     solution: ['Rxd8#'],
-    themes: ['backrank'],
+    themes: ['mate1', 'backrank'],
     rating: 700,
     title: '最終列への侵入とメイト',
     hint: 'd列のルークを活用して、相手の守備駒を破りバックランクメイトを決めましょう。',
@@ -264,7 +269,7 @@ export const PUZZLES: Puzzle[] = [
   },
   {
     id: 'p020',
-    fen: 'r1bqk1nr/pppp1ppp/2n5/4p3/1b2P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3',
+    fen: 'r1bqk1nr/pppp1ppp/2n5/4p3/1b2P3/5N2/PPP2PPP/RNBQKB1R w KQkq - 2 3',
     solution: ['c3'],
     themes: ['defence'],
     rating: 600,

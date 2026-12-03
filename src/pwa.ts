@@ -11,6 +11,16 @@
  */
 import { registerSW } from 'virtual:pwa-register';
 
+export type PwaEvent = { type: 'update-available' | 'offline-ready' };
+
+const listeners = new Set<(e: PwaEvent) => void>();
+let lastEvent: PwaEvent | null = null;
+
+function notify(e: PwaEvent) {
+  lastEvent = e;
+  for (const l of listeners) l(e);
+}
+
 /** Prompts the waiting worker to activate. */
 export const updateServiceWorker = registerSW({
   immediate: true,
@@ -22,15 +32,8 @@ export const updateServiceWorker = registerSW({
   },
 });
 
-export type PwaEvent = { type: 'update-available' | 'offline-ready' };
-
-const listeners = new Set<(e: PwaEvent) => void>();
-
-function notify(e: PwaEvent) {
-  for (const l of listeners) l(e);
-}
-
 export function onPwaEvent(fn: (e: PwaEvent) => void): () => void {
   listeners.add(fn);
+  if (lastEvent) fn(lastEvent);
   return () => listeners.delete(fn);
 }

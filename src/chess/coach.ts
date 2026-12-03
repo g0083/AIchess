@@ -2,7 +2,7 @@
  * AI Coach: real-time move explanations, opponent threat detection,
  * hanging-piece analysis, and puzzle blunder diagnostics for beginners.
  */
-import { Chess, type Color, type PieceSymbol, type Square } from 'chess.js';
+import { Chess, type Color, type Move, type PieceSymbol, type Square } from 'chess.js';
 import { PIECE_JA } from './rules';
 
 export interface MoveAdvice {
@@ -33,17 +33,33 @@ const PIECE_VALUES: Record<PieceSymbol, number> = {
   k: 100,
 };
 
+const UCI_RE = /^([a-h][1-8])([a-h][1-8])([qrbn])?$/;
+
+/** Applies a move in either UCI ("e1g1", "e7e8n") or SAN ("O-O", "e8=N") notation. */
+function applyMoveStr(c: Chess, sanOrUci: string): Move | null {
+  const trimmed = sanOrUci.trim();
+  const m = UCI_RE.exec(trimmed);
+  if (m) {
+    try {
+      const mv = c.move({ from: m[1], to: m[2], promotion: m[3] });
+      if (mv) return mv;
+    } catch {
+      /* fall through to SAN */
+    }
+  }
+  try {
+    return c.move(trimmed);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Explains why a move is good in clear, natural Japanese.
  */
 export function explainMove(fen: string, sanOrUci: string): MoveAdvice | null {
   const c = new Chess(fen);
-  let mv;
-  try {
-    mv = c.move(sanOrUci);
-  } catch {
-    return null;
-  }
+  const mv = applyMoveStr(c, sanOrUci);
   if (!mv) return null;
 
   const pieceName = PIECE_JA[mv.piece];
@@ -80,6 +96,7 @@ export function explainMove(fen: string, sanOrUci: string): MoveAdvice | null {
 
   // 3. Promotion
   if (mv.promotion) {
+    const promotedName = PIECE_JA[mv.promotion as PieceSymbol] ?? 'クイーン';
     return {
       san: mv.san,
       piece: mv.piece,
@@ -87,7 +104,7 @@ export function explainMove(fen: string, sanOrUci: string): MoveAdvice | null {
       from,
       to,
       title: 'ポーンの昇格（プロモーション）',
-      reason: '最奥段へ到達したポーンを最強のクイーンへと変身させ、圧倒的優位を築きます。',
+      reason: `最奥段へ到達したポーンを${promotedName}へと昇格させ、大きな戦力強化を図ります。`,
       category: 'tactic',
     };
   }
@@ -131,25 +148,37 @@ export function explainMove(fen: string, sanOrUci: string): MoveAdvice | null {
     };
   }
 
-  // 6. Fork check (attacks 2+ enemy pieces)
-  const afterMoves = c.moves({ verbose: true });
-  const attackedPieces = afterMoves
-    .filter((m) => m.from === to && m.captured)
-    .map((m) => m.captured as PieceSymbol);
-  const uniqueValuable = Array.from(new Set(attackedPieces)).filter(
-    (p) => PIECE_VALUES[p] >= 3 || p === 'k',
-  );
-  if (uniqueValuable.length >= 2) {
-    return {
-      san: mv.san,
-      piece: mv.piece,
-      pieceName,
-      from,
-      to,
-      title: `${pieceName}によるフォーク（両取り）`,
-      reason: '1手で相手の複数の重要駒を同時に攻撃し、逃げ切れない一方を確実に奪います。',
-      category: 'tactic',
-    };
+  // 6. Fork check (attacks 2+ valuable enemy pieces from the destination square)
+  const flipped = flipTurn(c.fen());
+  if (flipped) {
+    try {
+      const probe = new Chess(flipped);
+      const afterMoves = probe.moves({ verbose: true });
+      const seenTargets = new Set<string>();
+      const valuableTargets: PieceSymbol[] = [];
+      for (const m of afterMoves) {
+        if (m.from !== to || !m.captured || seenTargets.has(m.to)) continue;
+        seenTargets.add(m.to);
+        const cap = m.captured as PieceSymbol;
+        if (PIECE_VALUES[cap] >= 3 || cap === 'k') {
+          valuableTargets.push(cap);
+        }
+      }
+      if (valuableTargets.length >= 2) {
+        return {
+          san: mv.san,
+          piece: mv.piece,
+          pieceName,
+          from,
+          to,
+          title: `${pieceName}によるフォーク（両取り）`,
+          reason: '1手で相手の複数の重要駒を同時に攻撃し、逃げ切れない一方を確実に奪います。',
+          category: 'tactic',
+        };
+      }
+    } catch {
+      /* ignore invalid null-move probe */
+    }
   }
 
   // 7. Center occupation by pawn
@@ -170,7 +199,7 @@ export function explainMove(fen: string, sanOrUci: string): MoveAdvice | null {
   const origin = new Chess(fen);
   if (
     (mv.piece === 'n' || mv.piece === 'b') &&
-    origin.history().length < 16 &&
+    origin.moveNumber() <= 10 &&
     (from.endsWith('1') || from.endsWith('8'))
   ) {
     return {
@@ -258,34 +287,31 @@ export function explainOpponentThreat(
   if (lastMove) {
     const movedPiece = c.get(lastMove.to as Square);
     if (movedPiece) {
-      // Find my pieces that are under attack
-      const mySquares: Square[] = [];
+      // Find my pieces that are under attack and rank by piece value descending
+      const threats: { sq: Square; piece: PieceSymbol; value: number; isFree: boolean }[] = [];
       for (const rank of ['1', '2', '3', '4', '5', '6', '7', '8']) {
         for (const file of ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']) {
           const sq = (file + rank) as Square;
           const p = c.get(sq);
-          if (p && p.color === myColor) {
-            if (c.isAttacked(sq, enemyColor)) {
-              mySquares.push(sq);
-            }
+          if (!p || p.color !== myColor || p.type === 'k') continue;
+          if (!c.isAttacked(sq, enemyColor)) continue;
+          const isFree = !c.isAttacked(sq, myColor);
+          if (p.type === 'q' || p.type === 'r' || isFree) {
+            threats.push({ sq, piece: p.type, value: PIECE_VALUES[p.type], isFree });
           }
         }
       }
 
-      // Check if valuable pieces (Q, R, or undefended pieces) are targeted
-      for (const sq of mySquares) {
-        const p = c.get(sq);
-        if (!p) continue;
-        const isFree = !c.isAttacked(sq, myColor);
-        if (p.type === 'q' || p.type === 'r' || isFree) {
-          const pieceName = PIECE_JA[p.type];
-          return {
-            type: 'attack',
-            title: `${pieceName}が狙われています`,
-            message: `相手の着手により、${sq} にいるあなたの${pieceName}が攻撃の射程に入りました。逃がすか守りを足しましょう。`,
-            targetSquare: sq,
-          };
-        }
+      threats.sort((a, b) => b.value - a.value || Number(b.isFree) - Number(a.isFree));
+      if (threats.length > 0) {
+        const top = threats[0];
+        const pieceName = PIECE_JA[top.piece];
+        return {
+          type: 'attack',
+          title: `${pieceName}が狙われています`,
+          message: `相手の着手により、${top.sq} にいるあなたの${pieceName}が攻撃の射程に入りました。逃がすか守りを足しましょう。`,
+          targetSquare: top.sq,
+        };
       }
     }
   }
@@ -329,13 +355,8 @@ export function explainPuzzleBlunder(
   correctSan: string,
 ): string {
   const c = new Chess(fen);
-  let mv;
-  try {
-    mv = c.move(attemptedSan);
-  } catch {
-    return 'その手はルール上指すことができません。';
-  }
-  if (!mv) return '別の手を考えてみましょう。';
+  const mv = applyMoveStr(c, attemptedSan);
+  if (!mv) return 'その手はルール上指すことができません。';
 
   const enemyColor: Color = c.turn();
 
@@ -366,5 +387,6 @@ function flipTurn(fen: string): string | null {
   const parts = fen.split(' ');
   if (parts.length < 2) return null;
   parts[1] = parts[1] === 'w' ? 'b' : 'w';
+  if (parts.length >= 4) parts[3] = '-';
   return parts.join(' ');
 }

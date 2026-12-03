@@ -128,14 +128,14 @@ describe('room codes', () => {
 
   it('derives an avatar initial', () => {
     expect(nameInitial('山田')).toBe('山');
-    expect(nameInitial('')).toBe('ぐ');
+    expect(nameInitial('')).toBe('?');
   });
 });
 
 describe('join links', () => {
   it('parses a room code out of a full URL', () => {
     expect(
-      parseRoomInput('https://g0083.github.io/AIChess/?room=ABCD2345&join=1#p2p'),
+      parseRoomInput('https://g0083.github.io/AIChess/#/play/online?room=ABCD2345'),
     ).toBe('ABCD2345');
   });
 
@@ -160,7 +160,7 @@ describe('join links', () => {
     } as never;
     try {
       expect(joinUrl('ABCD2345')).toBe(
-        'https://g0083.github.io/AIChess/?room=ABCD2345&join=1#p2p',
+        'https://g0083.github.io/AIChess/#/play/online?room=ABCD2345',
       );
     } finally {
       delete (globalThis as { window?: unknown }).window;
@@ -174,18 +174,15 @@ describe('join links', () => {
     try {
       // A trailing slash in the config must not produce a double slash.
       const url = joinUrl('ABCD2345');
-      expect(url).toContain('/AIChess/?room=');
-      expect(url).not.toContain('//?room=');
+      expect(url).toContain('/AIChess/#/play/online?room=');
+      expect(url).not.toContain('//#/play/online');
     } finally {
       delete (globalThis as { window?: unknown }).window;
     }
   });
-  it('builds a URL with the query before the hash', () => {
+  it('builds a HashRouter online lobby URL with room query', () => {
     const url = joinUrl('ABCD2345');
-    expect(url).toContain('?room=ABCD2345');
-    expect(url.indexOf('?')).toBeLessThan(url.indexOf('#'));
-    expect(url.endsWith('#p2p')).toBe(true);
-    // Outside a browser there is no origin, so only assert it when present.
+    expect(url).toContain('#/play/online?room=ABCD2345');
     const origin = getPublicOrigin();
     if (origin) expect(url.startsWith(origin)).toBe(true);
   });

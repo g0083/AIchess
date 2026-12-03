@@ -46,6 +46,14 @@ export function AnalysisPage(): React.JSX.Element {
   const engineRef = useRef<Engine | null>(null);
   const seqRef = useRef(0);
 
+  // Quit and release the worker when unmounting or switching engine variants.
+  useEffect(() => {
+    return () => {
+      engineRef.current?.quit();
+      engineRef.current = null;
+    };
+  }, [variant]);
+
   /** Every position from the start up to each move, so the board can scrub. */
   const positions = useMemo(() => {
     const c = new Chess();
@@ -86,13 +94,19 @@ export function AnalysisPage(): React.JSX.Element {
     (async () => {
       setBusy(true);
       try {
-        if (!engineRef.current) {
+        if (!engineRef.current || engineRef.current.isDisposed || engineRef.current.variantName !== variant) {
+          engineRef.current?.quit();
           const e = new Engine();
-          await e.init(variant);
           engineRef.current = e;
+          await e.init(variant);
+          if (cancelled) {
+            e.quit();
+            if (engineRef.current === e) engineRef.current = null;
+            return;
+          }
         }
         const e = engineRef.current;
-        if (!e) return;
+        if (!e || cancelled) return;
         const seq = ++seqRef.current;
         const { infos } = await e.go({
           fen,
@@ -102,13 +116,13 @@ export function AnalysisPage(): React.JSX.Element {
           sideToMove: turn,
           onInfo: (i) => {
             // Discard results from a search that has already been superseded.
-            if (seq === seqRef.current && (i.multipv === 1 || infos.length === 1)) {
+            if (seq === seqRef.current && i.multipv === 1) {
               setEvalCp(i.evalCp);
             }
           },
         });
-        if (seq === seqRef.current) {
-          const best = infos.find((i) => i.multipv === 1) ?? latestByPv(infos)[0];
+        if (!cancelled && seq === seqRef.current) {
+          const best = latestByPv(infos)[0];
           if (best) setEvalCp(best.evalCp);
         }
       } catch (err) {
@@ -119,6 +133,7 @@ export function AnalysisPage(): React.JSX.Element {
     })();
     return () => {
       cancelled = true;
+      engineRef.current?.stop();
     };
   }, [fen, turn, variant, toast]);
 
@@ -167,36 +182,47 @@ export function AnalysisPage(): React.JSX.Element {
   };
 
   const loadPgn = () => {
-    const c = new Chess();
-    let ok = false;
-    try {
-      ok = Boolean(c.loadPgn(pgnInput));
-    } catch {
-      ok = false;
+    const trimmed = pgnInput.trim();
+    if (!trimmed) {
+      toast.error('PGNを読み込めませんでした。');
+      return;
     }
-    if (!ok) {
+    const c = new Chess();
+    try {
+      c.loadPgn(trimmed);
+    } catch {
       toast.error('PGNを読み込めませんでした。');
       return;
     }
     const hist = c.history({ verbose: true });
-    const pgnFen = c.header()['FEN'];
+    const pgnFen = c.getHeaders()['FEN'];
     const baseFen = pgnFen || START;
-    setStartFen(baseFen);
-    setMoves(
-      hist.map((m, i) => ({
+    if (hist.length === 0 && !pgnFen) {
+      toast.error('PGNを読み込めませんでした。');
+      return;
+    }
+    const replay = new Chess(baseFen);
+    const loadedMoves: GradedMove[] = [];
+    for (let i = 0; i < hist.length; i++) {
+      const m = hist[i];
+      replay.move({ from: m.from, to: m.to, promotion: m.promotion });
+      loadedMoves.push({
         ply: i + 1,
         san: m.san,
         from: m.from as never,
         to: m.to as never,
         piece: m.piece,
+        captured: m.captured,
         color: m.color,
         promotion: m.promotion,
-        fen: '',
+        fen: replay.fen(),
         castle: m.flags.includes('k') || m.flags.includes('q'),
         enPassant: m.flags.includes('e'),
-      })),
-    );
-    setCursor(hist.length);
+      });
+    }
+    setStartFen(baseFen);
+    setMoves(loadedMoves);
+    setCursor(loadedMoves.length);
   };
 
   const reset = () => {

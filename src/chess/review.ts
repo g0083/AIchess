@@ -6,7 +6,7 @@
  * The loss in centipawns becomes a grade the player can act on.
  */
 import { Chess } from 'chess.js';
-import { Engine } from '../ai/stockfish';
+import { Engine, latestByPv } from '../ai/stockfish';
 import { buildCandidates } from '../ai/opponent';
 import type { GradedMove, MoveGrade } from './session';
 import type { AiConfig } from '../ai/profile';
@@ -39,86 +39,125 @@ export async function gradeGame(
   moves: GradedMove[],
   ai: AiConfig,
   humanColor?: 'w' | 'b',
+  signal?: AbortSignal,
 ): Promise<ReviewResult> {
-  if (moves.length === 0) return { moves, pending: false };
+  if (moves.length === 0 || signal?.aborted) return { moves, pending: false };
 
   const engine = new Engine();
+  const onAbort = () => engine.quit();
+  signal?.addEventListener('abort', onAbort, { once: true });
+
   try {
-    await engine.init(ai.engine);
-  } catch {
-    // Review is a nicety: if the engine will not start, skip it silently.
-    return { moves, pending: false };
-  }
-
-  const out: GradedMove[] = [];
-  const chess = new Chess();
-
-  for (const m of moves) {
-    // Undo the move so we are standing on the position it was played from.
-    chess.undo();
-    const isHuman = humanColor ? m.color === humanColor : true;
-    if (!isHuman) {
-      out.push({ ...m });
-      chess.move(m.san);
-      continue;
-    }
-
-    let bestUci = '';
-    let bestSan = '';
-    let lossCp = 0;
-    let evalAfterCp: number | undefined;
-
     try {
+      await engine.init(ai.engine);
+    } catch {
+      // Review is a nicety: if the engine will not start, skip it silently.
+      return { moves, pending: false };
+    }
+    if (signal?.aborted) return { moves, pending: false };
+
+    const out: GradedMove[] = [];
+    const chess = new Chess();
+
+    for (const m of moves) {
+      if (signal?.aborted) return { moves, pending: false };
+
+      const isHuman = humanColor ? m.color === humanColor : true;
+      if (!isHuman) {
+        chess.move(m.san);
+        out.push({ ...m });
+        continue;
+      }
+
+      const beforeFen = chess.fen();
       const legal = chess
         .moves({ verbose: true })
         .map((x) => x.from + x.to + (x.promotion ?? ''));
-      const { infos } = await engine.go({
-        fen: chess.fen(),
-        multiPv: 1,
-        budgetType: 'depth',
-        budgetValue: 10,
-        sideToMove: m.color,
-      });
-      const cands = buildCandidates(infos, chess.fen(), m.color, new Set(legal));
-      if (cands.length > 0) {
-        bestUci = cands[0].uci;
-        bestSan = cands[0].san;
-        // How much did the played move cost? Recompute after playing it.
-        const playedUci = m.from + m.to + (m.promotion ?? '');
-        const played = cands.find((c) => c.uci === playedUci);
-        if (played) {
-          lossCp = played.lossCp;
-        } else {
-          // Not in the MultiPV window: fall back to a depth check on the move.
-          const probe = await engine.go({
-            fen: chess.fen(),
-            multiPv: 1,
-            budgetType: 'depth',
-            budgetValue: 10,
-            sideToMove: m.color,
-          });
-          void probe;
-          lossCp = 200;
+
+      let bestUci = '';
+      let bestSan = '';
+      let bestEvalCp: number | undefined;
+      let lossCp = 0;
+      let evalAfterCp: number | undefined;
+      let graded = false;
+
+      try {
+        const { infos } = await engine.go({
+          fen: beforeFen,
+          multiPv: 1,
+          budgetType: 'depth',
+          budgetValue: 10,
+          sideToMove: m.color,
+        });
+        if (signal?.aborted) return { moves, pending: false };
+        const cands = buildCandidates(infos, beforeFen, m.color, new Set(legal));
+        if (cands.length > 0) {
+          bestUci = cands[0].uci;
+          bestSan = cands[0].san;
+          bestEvalCp = cands[0].evalCp;
         }
-        evalAfterCp = cands[0].evalCp;
+      } catch {
+        /* engine hiccup: leave the move ungraded */
       }
-    } catch {
-      /* engine hiccup: leave the move ungraded */
+
+      chess.move(m.san);
+
+      if (bestEvalCp !== undefined && !signal?.aborted) {
+        const playedUci = m.from + m.to + (m.promotion ?? '');
+        const sign = m.color === 'w' ? 1 : -1;
+        if (playedUci === bestUci) {
+          lossCp = 0;
+          evalAfterCp = bestEvalCp;
+          graded = true;
+        } else if (chess.isCheckmate()) {
+          lossCp = 0;
+          evalAfterCp = m.color === 'w' ? 100_000 : -100_000;
+          graded = true;
+        } else if (chess.isDraw()) {
+          evalAfterCp = 0;
+          lossCp = Math.max(0, (bestEvalCp - evalAfterCp) * sign);
+          graded = true;
+        } else {
+          try {
+            const { infos: afterInfos } = await engine.go({
+              fen: chess.fen(),
+              multiPv: 1,
+              budgetType: 'depth',
+              budgetValue: 10,
+              sideToMove: chess.turn(),
+            });
+            if (signal?.aborted) return { moves, pending: false };
+            const afterBest = latestByPv(afterInfos)[0];
+            if (afterBest) {
+              evalAfterCp = afterBest.evalCp;
+              lossCp = Math.max(0, (bestEvalCp - evalAfterCp) * sign);
+              graded = true;
+            }
+          } catch {
+            /* engine hiccup */
+          }
+        }
+      }
+
+      out.push(
+        graded
+          ? {
+              ...m,
+              grade: gradeFor(lossCp),
+              lossCp,
+              bestUci,
+              bestSan,
+              evalAfterCp,
+            }
+          : { ...m },
+      );
     }
 
-    chess.move(m.san);
-    out.push({
-      ...m,
-      grade: gradeFor(lossCp),
-      lossCp,
-      bestUci,
-      bestSan,
-      evalAfterCp,
-    });
+    return { moves: out, pending: false };
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    engine.quit();
   }
-
-  engine.quit();
-  return { moves: out, pending: false };
 }
 
 /** A one-line Japanese summary of the weakest moments. */

@@ -10,11 +10,12 @@
  * with chess.js and broadcasts the resulting FEN. That makes divergence
  * structurally impossible rather than something we have to detect afterwards.
  */
-import { joinRoom } from 'trystero/nostr';
+import { joinRoom, selfId } from 'trystero/nostr';
 import { P2P_APP_ID } from './roomCodes';
 
 export type Role = 'host' | 'guest';
 export type RoomStatus = 'idle' | 'connecting' | 'connected' | 'failed' | 'closed';
+export type OfferAction = 'offer' | 'accept' | 'decline';
 
 export interface Peer {
   id: string;
@@ -26,6 +27,13 @@ export interface AuthState {
   fen: string;
   ply: number;
   lastMove: string | null;
+  moves: string[];
+  wMs?: number;
+  bMs?: number;
+  turn?: 'w' | 'b';
+  sentAt?: number;
+  clockPresetId?: string;
+  reset?: boolean;
 }
 
 export interface RoomHandlers {
@@ -38,8 +46,8 @@ export interface RoomHandlers {
   onState?: (state: AuthState) => void;
   onChat?: (peerId: string, name: string, text: string) => void;
   onResign?: (peerId: string) => void;
-  onDrawOffer?: (peerId: string) => void;
-  onRematch?: (peerId: string) => void;
+  onDraw?: (action: OfferAction, peerId: string) => void;
+  onRematch?: (action: OfferAction, peerId: string) => void;
   /** Host-side: a (re)joining peer wants the current position. */
   onRequestState?: (peerId: string) => void;
   onRenamed?: (peer: Peer) => void;
@@ -48,17 +56,15 @@ export interface RoomHandlers {
 /* The trystero types are structurally typed; a local shape keeps the library's
    internals from leaking into the rest of the app. */
 interface Action<T = unknown> {
-  send: (data: T, target?: string) => void;
+  send: (data: T, options?: { target?: string }) => Promise<void> | void;
   onMessage: ((data: T, meta: { peerId: string }) => void) | null;
-  onProgress: ((p: { peerId: string; progress: number }) => void) | null;
 }
 interface RoomInternal {
   makeAction: <T>(name: string) => Action<T>;
   onPeerJoin: ((id: string) => void) | null;
   onPeerLeave: ((id: string) => void) | null;
   ping: (id: string) => Promise<number>;
-  leave: () => void;
-  selfId: string;
+  leave: () => Promise<void> | void;
 }
 
 type Empty = Record<string, never>;
@@ -71,15 +77,16 @@ export class Room {
   private h: RoomHandlers;
   private _status: RoomStatus = 'idle';
   private peers = new Map<string, Peer>();
+  private opponentId: string | null = null;
 
   private act!: {
-    hello: Action<{ name: string; spectator: boolean }>;
+    hello: Action<{ name: string; spectator: boolean; reply?: boolean }>;
     move: Action<{ from: string; to: string; promotion?: string }>;
     state: Action<AuthState>;
     chat: Action<{ text: string }>;
     resign: Action<Empty>;
-    draw: Action<Empty>;
-    rematch: Action<Empty>;
+    draw: Action<{ action: OfferAction }>;
+    rematch: Action<{ action: OfferAction }>;
     req: Action<Empty>;
   };
 
@@ -93,8 +100,7 @@ export class Room {
     this.room = joinRoom(
       { appId: P2P_APP_ID },
       this.code,
-      // onError is present at runtime but absent from the published types.
-      { onError: (err: unknown) => this.onRelayError(err) } as never,
+      { onJoinError: (details) => this.onRelayError(details) },
     ) as unknown as RoomInternal;
 
     this.act = {
@@ -112,51 +118,84 @@ export class Room {
     this.room.onPeerLeave = (id) => this.handleLeave(id);
 
     this.act.hello.onMessage = (data, meta) => {
+      if (this.opponentId === null && !data?.spectator) {
+        this.opponentId = meta.peerId;
+      }
+      const prev = this.peers.get(meta.peerId);
       const peer: Peer = {
         id: meta.peerId,
         name: String(data?.name ?? 'ゲスト').slice(0, 24),
-        spectator: Boolean(data?.spectator),
+        spectator: Boolean(data?.spectator) || (this.opponentId !== null && meta.peerId !== this.opponentId),
       };
       this.peers.set(meta.peerId, peer);
-      this.h.onRenamed?.(peer);
-      // Reply so both sides learn each other's names immediately.
-      this.act.hello.send({ name: this.displayName, spectator: false }, meta.peerId);
-      if (this.peers.size > 0) this.setStatus('connected');
+      const changed = !prev || prev.name !== peer.name || prev.spectator !== peer.spectator;
+      if (changed && meta.peerId === this.opponentId) {
+        this.h.onRenamed?.(peer);
+      }
+      // Reply once so both sides learn each other's names without looping.
+      if (!data?.reply) {
+        this.sendHello(meta.peerId, true);
+      }
+      if (this.peers.size > 0 && this._status !== 'connected') {
+        this.setStatus('connected');
+      }
     };
 
-    this.act.move.onMessage = (data) => {
-      if (this.role !== 'host') return;
+    this.act.move.onMessage = (data, meta) => {
+      if (this.role !== 'host' || meta.peerId !== this.opponentId) return;
       this.h.onMoveProposal?.(String(data?.from), String(data?.to), data?.promotion);
     };
 
-    this.act.state.onMessage = (data) => {
+    this.act.state.onMessage = (data, meta) => {
       if (this.role === 'host') return;
+      if (this.opponentId === null) this.opponentId = meta.peerId;
+      if (meta.peerId !== this.opponentId) return;
       this.h.onState?.(data);
     };
 
     this.act.chat.onMessage = (data, meta) => {
+      if (meta.peerId !== this.opponentId) return;
       const text = String(data?.text ?? '').slice(0, 500);
       if (text) this.h.onChat?.(meta.peerId, this.peerName(meta.peerId), text);
     };
 
-    this.act.resign.onMessage = (_d, meta) => this.h.onResign?.(meta.peerId);
-    this.act.draw.onMessage = (_d, meta) => this.h.onDrawOffer?.(meta.peerId);
-    this.act.rematch.onMessage = (_d, meta) => this.h.onRematch?.(meta.peerId);
+    this.act.resign.onMessage = (_d, meta) => {
+      if (meta.peerId !== this.opponentId) return;
+      this.h.onResign?.(meta.peerId);
+    };
+
+    this.act.draw.onMessage = (data, meta) => {
+      if (meta.peerId !== this.opponentId) return;
+      const action = data?.action;
+      if (action === 'offer' || action === 'accept' || action === 'decline') {
+        this.h.onDraw?.(action, meta.peerId);
+      }
+    };
+
+    this.act.rematch.onMessage = (data, meta) => {
+      if (meta.peerId !== this.opponentId) return;
+      const action = data?.action;
+      if (action === 'offer' || action === 'accept' || action === 'decline') {
+        this.h.onRematch?.(action, meta.peerId);
+      }
+    };
 
     this.act.req.onMessage = (_d, meta) => {
-      if (this.role === 'host') this.h.onRequestState?.(meta.peerId);
+      if (this.role !== 'host') return;
+      if (this.opponentId !== null && meta.peerId !== this.opponentId) return;
+      this.h.onRequestState?.(meta.peerId);
     };
 
     // Announce to whoever is already in the room.
     this.sendHello();
   }
 
-get status(): RoomStatus {
+  get status(): RoomStatus {
     return this._status;
   }
 
   get selfId(): string {
-    return this.room.selfId;
+    return selfId;
   }
 
   peerList(): Peer[] {
@@ -185,69 +224,126 @@ get status(): RoomStatus {
     this.h.onStatus?.(s, detail);
   }
 
-  private onRelayError(err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    this.setStatus(this.peers.size > 0 ? 'connected' : 'failed', msg);
+  private safeSend<T>(action: Action<T>, data: T, target?: string) {
+    if (this._status === 'closed') return;
+    try {
+      const res = action.send(data, target ? { target } : undefined);
+      if (res && typeof res.catch === 'function') {
+        res.catch(() => {
+          /* peer disconnected or channel closed */
+        });
+      }
+    } catch {
+      /* ignore synchronous send failure */
+    }
+  }
+
+  private onRelayError(details: unknown) {
+    let msg: string;
+    if (details && typeof details === 'object' && 'error' in details) {
+      const errVal = (details as { error: unknown }).error;
+      msg = errVal instanceof Error ? errVal.message : String(errVal ?? '');
+    } else if (details instanceof Error) {
+      msg = details.message;
+    } else {
+      msg = String(details ?? '');
+    }
+    this.setStatus(this.peers.size > 0 ? 'connected' : 'failed', msg || undefined);
   }
 
   private handleJoin(id: string) {
-    // The real name arrives with the hello message.
-    this.peers.set(id, { id, name: '接続中', spectator: false });
-    this.sendHello(id);
+    if (this.opponentId === null) {
+      this.opponentId = id;
+    }
+    const peer: Peer = {
+      id,
+      name: '接続中',
+      spectator: id !== this.opponentId,
+    };
+    this.peers.set(id, peer);
+    this.sendHello(id, false);
     this.setStatus('connected');
-    const p = this.peers.get(id);
-    if (p) this.h.onPeerJoin?.(p);
+    if (id === this.opponentId) {
+      this.h.onPeerJoin?.(peer);
+    }
   }
 
   private handleLeave(id: string) {
     this.peers.delete(id);
-    this.h.onPeerLeave?.(id);
-    if (this.peers.size === 0) this.setStatus('idle');
+    if (id === this.opponentId) {
+      this.opponentId = null;
+      this.h.onPeerLeave?.(id);
+    }
+    if (this.peers.size === 0 && this._status !== 'closed') {
+      this.setStatus('idle');
+    }
   }
 
-  private sendHello(target?: string) {
-    this.act.hello.send({ name: this.displayName, spectator: false }, target);
+  private sendHello(target?: string, reply?: boolean) {
+    this.safeSend(
+      this.act.hello,
+      reply ? { name: this.displayName, spectator: false, reply: true } : { name: this.displayName, spectator: false },
+      target,
+    );
   }
 
   // --- outbound messages --------------------------------------------------
   sendMove(from: string, to: string, promotion?: string) {
-    this.act.move.send({ from, to, promotion });
+    this.safeSend(this.act.move, { from, to, promotion }, this.opponentId ?? undefined);
   }
 
   /** Host only: broadcast the authoritative position. */
-  sendState(fen: string, ply: number, lastMove: string | null) {
+  sendState(state: AuthState, target?: string) {
     if (this.role !== 'host') return;
-    this.act.state.send({ fen, ply, lastMove });
+    this.safeSend(this.act.state, state, target ?? this.opponentId ?? undefined);
   }
 
   sendChat(text: string) {
-    this.act.chat.send({ text: text.slice(0, 500) });
+    this.safeSend(this.act.chat, { text: text.slice(0, 500) }, this.opponentId ?? undefined);
   }
 
   sendResign() {
-    this.act.resign.send({});
+    this.safeSend(this.act.resign, {}, this.opponentId ?? undefined);
   }
 
-  sendDrawOffer() {
-    this.act.draw.send({});
+  sendDraw(action: OfferAction) {
+    this.safeSend(this.act.draw, { action }, this.opponentId ?? undefined);
   }
 
-  sendRematch() {
-    this.act.rematch.send({});
+  sendRematch(action: OfferAction) {
+    this.safeSend(this.act.rematch, { action }, this.opponentId ?? undefined);
   }
 
   /** Guest only: ask the host to resend the current position. */
   requestState() {
     if (this.role !== 'guest') return;
-    this.act.req.send({});
+    this.safeSend(this.act.req, {}, this.opponentId ?? undefined);
   }
 
   close() {
+    if (this._status === 'closed') return;
+    this.room.onPeerJoin = null;
+    this.room.onPeerLeave = null;
+    this.act.hello.onMessage = null;
+    this.act.move.onMessage = null;
+    this.act.state.onMessage = null;
+    this.act.chat.onMessage = null;
+    this.act.resign.onMessage = null;
+    this.act.draw.onMessage = null;
+    this.act.rematch.onMessage = null;
+    this.act.req.onMessage = null;
+    this.peers.clear();
+    this.opponentId = null;
     try {
-      this.room.leave();
+      const res = this.room.leave();
+      if (res && typeof res.catch === 'function') {
+        res.catch(() => {
+          /* already gone */
+        });
+      }
     } catch {
       /* already gone */
     }
-    this._status = 'closed';
+    this.setStatus('closed');
   }
 }

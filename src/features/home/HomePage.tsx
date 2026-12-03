@@ -8,8 +8,14 @@ import { useProgress, solvedToday, dailyDone as isDailyDone } from '../../store/
 export function HomePage(): React.JSX.Element {
   const nav = useNavigate();
   useEffect(() => {
-    const raw = new URLSearchParams(window.location.search).get('room');
+    const params = new URLSearchParams(window.location.search);
+    const raw = params.get('room');
     if (raw) {
+      params.delete('room');
+      const nextSearch = params.toString();
+      const nextUrl =
+        window.location.pathname + (nextSearch ? `?${nextSearch}` : '') + window.location.hash;
+      window.history.replaceState(null, '', nextUrl);
       nav(`/play/online?room=${encodeURIComponent(raw)}`, { replace: true });
     }
   }, [nav]);

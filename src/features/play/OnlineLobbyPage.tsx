@@ -15,7 +15,7 @@ import { useToast } from '../../components/Toast';
 export function OnlineLobbyPage(): React.JSX.Element {
   const nav = useNavigate();
   const toast = useToast();
-  const [params] = useSearchParams();
+  const [params, setParams] = useSearchParams();
 
   const name = useSettings((s) => s.displayName);
   const clockPresetId = useSettings((s) => s.clockPresetId);
@@ -39,13 +39,32 @@ export function OnlineLobbyPage(): React.JSX.Element {
     document.addEventListener('visibilitychange', check);
     return () => document.removeEventListener('visibilitychange', check);
   }, [params]);
-const origin = getPublicOrigin();
+
+  const dismissPending = () => {
+    setPending(null);
+    if (params.has('room')) {
+      const next = new URLSearchParams(params);
+      next.delete('room');
+      setParams(next, { replace: true });
+    }
+    const locUrl = new URL(window.location.href);
+    if (locUrl.searchParams.has('room')) {
+      locUrl.searchParams.delete('room');
+      window.history.replaceState(window.history.state, '', locUrl.toString());
+    }
+  };
+
+  const origin = getPublicOrigin();
 
   const host = () =>
-    nav('/play/online/host', { state: { room, whiteName: playerName(name), clockPresetId } });
+    nav(`/play/online/host?room=${encodeURIComponent(room)}`, {
+      state: { room, whiteName: playerName(name), clockPresetId },
+    });
 
   const join = (code: string) =>
-    nav('/play/online/join', { state: { room: code, blackName: playerName(name), clockPresetId } });
+    nav(`/play/online/join?room=${encodeURIComponent(code)}`, {
+      state: { room: code, blackName: playerName(name), clockPresetId },
+    });
 
   const submitInput = () => {
     const code = parseRoomInput(input);
@@ -91,7 +110,7 @@ const origin = getPublicOrigin();
                 onChange={(e) => setInput(e.target.value)}
                 placeholder="ROOM-XXXX-XXXX"
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') submitInput();
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) submitInput();
                 }}
               />
               <button className="btn" disabled={!input.trim()} onClick={submitInput}>
@@ -110,7 +129,8 @@ const origin = getPublicOrigin();
         <Field label="あなたの表示名" hint="相手の画面にもこの名前が表示されます。">
           <input
             className="input"
-            value={playerName(name)}
+            value={name}
+            placeholder="ゲスト"
             maxLength={24}
             onChange={(e) => set('displayName', e.target.value.slice(0, 24))}
           />
@@ -160,10 +180,10 @@ const origin = getPublicOrigin();
       <Dialog
         open={!!pending && !scanning}
         title="対戦室が見つかりました"
-        onClose={() => setPending(null)}
+        onClose={dismissPending}
         footer={
           <>
-            <button className="btn" onClick={() => setPending(null)}>
+            <button className="btn" onClick={dismissPending}>
               やめる
             </button>
             <button className="btn btn--primary" onClick={() => join(pending!)}>

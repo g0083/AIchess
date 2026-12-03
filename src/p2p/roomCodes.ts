@@ -11,16 +11,27 @@
 
 const ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
 
-/** Number of data characters in a generated code. 32^8 is about 40 bits. */
+/** Number of data characters in a generated code. 31^8 is about 40 bits. */
 const CODE_LEN = 8;
 
 /** Namespaced so it cannot collide with any other trystero app. */
 export const P2P_APP_ID = 'shogiya-chess-p2p-v1';
 
 export function makeRoomCode(): string {
-  const bytes = new Uint8Array(CODE_LEN);
-  crypto.getRandomValues(bytes);
-  return Array.from(bytes, (b) => ALPHABET[b % ALPHABET.length]).join('');
+  // 31 * 8 = 248; reject 248..255 to eliminate modulo bias.
+  const limit = 248;
+  const out: string[] = [];
+  const buf = new Uint8Array(CODE_LEN * 2);
+  while (out.length < CODE_LEN) {
+    crypto.getRandomValues(buf);
+    for (let i = 0; i < buf.length && out.length < CODE_LEN; i++) {
+      const b = buf[i];
+      if (b < limit) {
+        out.push(ALPHABET[b % ALPHABET.length]);
+      }
+    }
+  }
+  return out.join('');
 }
 
 export function isValidRoomCode(code: string): boolean {
@@ -55,5 +66,6 @@ export function sanitizeDisplayName(raw: string): string {
 
 /** First character of a display name, used for the avatar badge. */
 export function nameInitial(name: string): string {
-  return [...name][0] ?? 'ぐ';
+  const trimmed = name.trim();
+  return [...trimmed][0] ?? '?';
 }

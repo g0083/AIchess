@@ -2,17 +2,23 @@
  * The P2P game screen, shared by host and guest.
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useLocation, useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { Board } from '../../components/Board';
 import { MoveList } from '../../components/MoveList';
 import { Dialog, Icon, ICONS } from '../../components/ui';
 import { useToast } from '../../components/Toast';
 import { useP2P } from '../../p2p/useP2P';
-import { formatRoomCode, nameInitial, sanitizeDisplayName } from '../../p2p/roomCodes';
+import {
+  formatRoomCode,
+  nameInitial,
+  normaliseRoomCode,
+  sanitizeDisplayName,
+} from '../../p2p/roomCodes';
 import { clockById, formatClock } from '../../chess/clock';
 import { materialSummary, PIECE_JA, type Color } from '../../chess/rules';
 import { useArchive, buildPgn } from '../../store/archive';
 import { useProgress } from '../../store/progress';
+import { playerName, useSettings } from '../../store/settings';
 
 interface NavState {
   room?: string;
@@ -24,19 +30,29 @@ interface NavState {
 export function P2PGamePage({ role }: { role: 'host' | 'guest' }): React.JSX.Element {
   const nav = useNavigate();
   const loc = useLocation();
+  const [params] = useSearchParams();
   const toast = useToast();
   const st = (loc.state ?? {}) as NavState;
 
-  const code = (st.room ?? '').toUpperCase();
-  const myName = sanitizeDisplayName(
-    role === 'host' ? (st.whiteName ?? 'ホスト') : (st.blackName ?? 'ゲスト'),
-  );
-  const clockCfg = useMemo(() => clockById(st.clockPresetId ?? 'sudoku-10-5'), [st.clockPresetId]);
+  const savedDisplayName = useSettings((s) => s.displayName);
+  const savedClockPresetId = useSettings((s) => s.clockPresetId);
+  const confirmResign = useSettings((s) => s.confirmResign);
+
+  const code = normaliseRoomCode(st.room ?? params.get('room') ?? '') ?? '';
+  const fallbackName = playerName(savedDisplayName);
+  const myName =
+    sanitizeDisplayName(
+      role === 'host' ? (st.whiteName ?? fallbackName) : (st.blackName ?? fallbackName),
+    ) || (role === 'host' ? 'ホスト' : 'ゲスト');
+  const clockPresetId = st.clockPresetId ?? savedClockPresetId ?? 'sudoku-10-5';
+  const clockCfg = useMemo(() => clockById(clockPresetId), [clockPresetId]);
   const saveGame = useArchive((s) => s.save);
   const addGame = useProgress((s) => s.addGame);
 
   const [orientation, setOrientation] = useState<Color>(role === 'host' ? 'w' : 'b');
   const [draft, setDraft] = useState('');
+  const [resignOpen, setResignOpen] = useState(false);
+  const [finishDismissed, setFinishDismissed] = useState(false);
   // Captured so the finish callback can read the peer name.
   const peerRef = useRef('接続中');
 
@@ -45,6 +61,7 @@ export function P2PGamePage({ role }: { role: 'host' | 'guest' }): React.JSX.Ele
     role,
     myName,
     clock: clockCfg,
+    clockPresetId,
     onFinish: (result, moves, reason) => {
       addGame();
       const peer = peerRef.current;
@@ -73,9 +90,9 @@ export function P2PGamePage({ role }: { role: 'host' | 'guest' }): React.JSX.Ele
     peerRef.current = p2p.peer?.name ?? '接続中';
   }, [p2p.peer]);
 
-  const closeRef = useRef(p2p.close);
-  closeRef.current = p2p.close;
-  useEffect(() => () => closeRef.current(), []);
+  useEffect(() => {
+    if (!p2p.finished) setFinishDismissed(false);
+  }, [p2p.finished]);
 
   const peerName = p2p.peer?.name ?? '接続中';
   const whiteName = role === 'host' ? myName : peerName;
@@ -93,39 +110,61 @@ export function P2PGamePage({ role }: { role: 'host' | 'guest' }): React.JSX.Ele
     );
   }
 
+  const handleResignClick = () => {
+    if (confirmResign) setResignOpen(true);
+    else p2p.resign();
+  };
+
+  const blackCard = (
+    <PlayerCard
+      name={blackName}
+      side="b"
+      active={p2p.turn === 'b' && !p2p.finished}
+      you={role === 'guest'}
+      summary={summary.black}
+      time={formatClock(p2p.clockRead('b'))}
+    />
+  );
+
+  const whiteCard = (
+    <PlayerCard
+      name={whiteName}
+      side="w"
+      active={p2p.turn === 'w' && !p2p.finished}
+      you={role === 'host'}
+      summary={summary.white}
+      time={formatClock(p2p.clockRead('w'))}
+    />
+  );
+
   return (
     <>
       <div className="game-shell">
         <div className="game-shell__players">
-          <PlayerCard
-            name={blackName}
-            side="b"
-            active={p2p.turn === 'b'}
-            you={role === 'guest'}
-            summary={summary.black}
-            time={formatClock(p2p.clockRead('b'))}
-          />
-          <PlayerCard
-            name={whiteName}
-            side="w"
-            active={p2p.turn === 'w'}
-            you={role === 'host'}
-            summary={summary.white}
-            time={formatClock(p2p.clockRead('w'))}
-          />
+          {orientation === 'w' ? (
+            <>
+              {blackCard}
+              {whiteCard}
+            </>
+          ) : (
+            <>
+              {whiteCard}
+              {blackCard}
+            </>
+          )}
         </div>
 
         <div className="game-shell__board">
           <div className="board-col">
             <Board
-              fen={p2p.fen}
+              fen={p2p.displayFen}
               turn={p2p.myTurn ? p2p.myColor : null}
               orientation={orientation}
               dests={p2p.dests}
               lastMove={p2p.lastMove ?? undefined}
               check={p2p.inCheck}
               viewOnly={!p2p.myTurn}
-              onMove={(f, t) => p2p.play(f, t)}
+              onMove={(f, t, promo) => p2p.play(f, t, promo)}
             />
           </div>
         </div>
@@ -147,12 +186,25 @@ export function P2PGamePage({ role }: { role: 'host' | 'guest' }): React.JSX.Ele
                 <Icon path={ICONS.flip} size={15} />
                 反転
               </button>
-              <button className="btn btn--sm" onClick={p2p.resign} disabled={p2p.finished}>
+              <button className="btn btn--sm" onClick={handleResignClick} disabled={p2p.finished}>
                 投了
               </button>
-              <button className="btn btn--sm" onClick={p2p.offerDraw} disabled={p2p.finished}>
-                引き分け
+              <button
+                className="btn btn--sm"
+                onClick={p2p.offerDraw}
+                disabled={p2p.finished || !p2p.ready || p2p.drawOfferState !== 'none'}
+              >
+                {p2p.drawOfferState === 'sent' ? '引き分け申請中' : '引き分け'}
               </button>
+              {p2p.finished ? (
+                <button
+                  className="btn btn--sm btn--primary"
+                  onClick={p2p.requestRematch}
+                  disabled={!p2p.ready || p2p.rematchState !== 'none'}
+                >
+                  {p2p.rematchState === 'sent' ? '再戦申請中' : '再戦'}
+                </button>
+              ) : null}
               <button className="btn btn--sm" onClick={() => nav('/play/online')}>
                 やめる
               </button>
@@ -185,9 +237,10 @@ export function P2PGamePage({ role }: { role: 'host' | 'guest' }): React.JSX.Ele
                 maxLength={500}
                 placeholder="メッセージ"
                 aria-label="メッセージ"
+                disabled={!p2p.ready}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing && p2p.ready && draft.trim()) {
                     p2p.sendChat(draft);
                     setDraft('');
                   }
@@ -195,7 +248,7 @@ export function P2PGamePage({ role }: { role: 'host' | 'guest' }): React.JSX.Ele
               />
               <button
                 className="btn"
-                disabled={!draft.trim()}
+                disabled={!p2p.ready || !draft.trim()}
                 onClick={() => {
                   p2p.sendChat(draft);
                   setDraft('');
@@ -209,7 +262,31 @@ export function P2PGamePage({ role }: { role: 'host' | 'guest' }): React.JSX.Ele
       </div>
 
       <Dialog
-        open={p2p.drawOffered}
+        open={resignOpen}
+        title="投了しますか"
+        onClose={() => setResignOpen(false)}
+        footer={
+          <>
+            <button className="btn" onClick={() => setResignOpen(false)}>
+              キャンセル
+            </button>
+            <button
+              className="btn btn--primary"
+              onClick={() => {
+                setResignOpen(false);
+                p2p.resign();
+              }}
+            >
+              投了する
+            </button>
+          </>
+        }
+      >
+        <p>この対局を投了します。よろしいですか？</p>
+      </Dialog>
+
+      <Dialog
+        open={p2p.drawOfferState === 'received'}
         title="引き分けの申し出"
         onClose={p2p.declineDraw}
         footer={
@@ -227,7 +304,7 @@ export function P2PGamePage({ role }: { role: 'host' | 'guest' }): React.JSX.Ele
       </Dialog>
 
       <Dialog
-        open={p2p.rematchOffered}
+        open={p2p.rematchState === 'received'}
         title="再戦の申し出"
         onClose={p2p.declineRematch}
         footer={
@@ -235,7 +312,7 @@ export function P2PGamePage({ role }: { role: 'host' | 'guest' }): React.JSX.Ele
             <button className="btn" onClick={p2p.declineRematch}>
               やめる
             </button>
-            <button className="btn btn--primary" onClick={p2p.restart}>
+            <button className="btn btn--primary" onClick={p2p.acceptRematch}>
               再戦する
             </button>
           </>
@@ -245,16 +322,23 @@ export function P2PGamePage({ role }: { role: 'host' | 'guest' }): React.JSX.Ele
       </Dialog>
 
       <Dialog
-        open={p2p.finished}
+        open={p2p.finished && !finishDismissed && p2p.rematchState !== 'received'}
         title="対局終了"
-        onClose={() => undefined}
+        onClose={() => setFinishDismissed(true)}
         footer={
           <>
+            <button className="btn" onClick={() => setFinishDismissed(true)}>
+              盤面を見る
+            </button>
             <button className="btn" onClick={() => nav('/play/online')}>
               やめる
             </button>
-            <button className="btn btn--primary" onClick={p2p.restart}>
-              再戦
+            <button
+              className="btn btn--primary"
+              onClick={p2p.requestRematch}
+              disabled={!p2p.ready || p2p.rematchState !== 'none'}
+            >
+              {p2p.rematchState === 'sent' ? '再戦申請中' : '再戦'}
             </button>
           </>
         }

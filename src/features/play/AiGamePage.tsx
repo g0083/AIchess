@@ -27,6 +27,7 @@ export function AiGamePage(): React.JSX.Element {
   const nav = useNavigate();
   const ai = useSettings((s) => s.ai);
   const clockPresetId = useSettings((s) => s.clockPresetId);
+  const confirmResign = useSettings((s) => s.confirmResign);
   const name = useSettings((s) => s.displayName);
   const addGame = useProgress((s) => s.addGame);
   const saveGame = useArchive((s) => s.save);
@@ -39,6 +40,7 @@ export function AiGamePage(): React.JSX.Element {
 
   const clockCfg = useMemo(() => clockById(clockPresetId), [clockPresetId]);
   const [finished, setFinished] = useState<null | { winner: Color | 'draw' }>(null);
+  const [confirmResignOpen, setConfirmResignOpen] = useState(false);
   const [review, setReview] = useState<{ moves: GradedMove[]; pending: boolean } | null>(null);
   const [orientation, setOrientation] = useState<Color>(mySide);
 
@@ -91,12 +93,16 @@ export function AiGamePage(): React.JSX.Element {
       }),
       moves: session.moves.map((m) => m.san),
     });
+    const controller = new AbortController();
     if (ai.blunderDetection) {
       setReview({ moves: [], pending: true });
-      void gradeGame(session.moves, ai, mySide).then((r) => setReview(r));
+      void gradeGame(session.moves, ai, mySide, controller.signal).then((r) => {
+        if (!controller.signal.aborted) setReview(r);
+      });
     } else {
       setReview({ moves: session.moves, pending: false });
     }
+    return () => controller.abort();
     // Only once per finished game.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [finished]);
@@ -106,6 +112,13 @@ export function AiGamePage(): React.JSX.Element {
     [review],
   );
 
+  const handleResignClick = () => {
+    if (confirmResign) {
+      setConfirmResignOpen(true);
+    } else {
+      session.resign(mySide);
+    }
+  };
 
   return (
     <>
@@ -135,7 +148,7 @@ export function AiGamePage(): React.JSX.Element {
           <div className="board-tools board-tools--wrap">
             <button
               className="btn btn--sm"
-              onClick={() => session.undo()}
+              onClick={() => session.takeback()}
               disabled={session.ply === 0}
             >
               1手戻す
@@ -149,7 +162,7 @@ export function AiGamePage(): React.JSX.Element {
             </button>
             <button
               className="btn btn--sm"
-              onClick={() => session.resign()}
+              onClick={handleResignClick}
               disabled={session.result.over}
             >
               投了
@@ -159,6 +172,30 @@ export function AiGamePage(): React.JSX.Element {
         onExit={() => nav('/play/ai')}
         exitLabel="設定に戻る"
       />
+
+      <Dialog
+        open={confirmResignOpen}
+        title="投了の確認"
+        onClose={() => setConfirmResignOpen(false)}
+        footer={
+          <>
+            <button className="btn" onClick={() => setConfirmResignOpen(false)}>
+              キャンセル
+            </button>
+            <button
+              className="btn btn--primary"
+              onClick={() => {
+                setConfirmResignOpen(false);
+                session.resign(mySide);
+              }}
+            >
+              投了する
+            </button>
+          </>
+        }
+      >
+        <p>この対局を投了しますか？</p>
+      </Dialog>
 
       <Dialog
         open={!!finished}

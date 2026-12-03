@@ -97,8 +97,9 @@ for (const p of PUZZLES) {
   }
 
   const stored = p.solution[0];
-  if (stored === bestSan) {
-    console.log(`[verify:puzzles] ${p.id} OK (${stored})`);
+  const allowed = [stored, ...(p.altSolutions ?? [])];
+  if (allowed.includes(bestSan)) {
+    console.log(`[verify:puzzles] ${p.id} OK (${bestSan})`);
     continue;
   }
 

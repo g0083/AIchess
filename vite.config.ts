@@ -8,7 +8,7 @@ export default defineConfig({
   plugins: [
     react(),
     VitePWA({
-      registerType: 'autoUpdate',
+      registerType: 'prompt',
       injectRegister: null,
       includeAssets: ['icons/favicon.svg', 'icons/apple-touch-icon.png', 'app-config.json'],
       manifest: {
@@ -43,7 +43,7 @@ export default defineConfig({
           { name: 'AIと対戦', short_name: 'AI対戦', url: './index.html#/play/ai' },
           { name: 'P2P対戦', short_name: 'P2P', url: './index.html#/play/online' },
           { name: '学習モード', short_name: '学習', url: './index.html#/learn' },
-          { name: '戦術パズル', short_name: 'パズル', url: './index.html#/learn/tactics' },
+          { name: '戦術パズル', short_name: 'パズル', url: './index.html#/learn/puzzles' },
         ],
       },
       workbox: {
@@ -56,14 +56,23 @@ export default defineConfig({
         maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
         runtimeCaching: [
           {
-            // The lite engine: cache first so the second visit works offline instantly.
+            // The lite and optional full engines: cache first so repeat visits work offline.
             urlPattern: /\/engine\/.*\.(wasm|js)$/,
             handler: 'CacheFirst',
             options: {
               cacheName: 'chess-engines',
-              expiration: { maxEntries: 4, maxAgeSeconds: 60 * 60 * 24 * 90 },
+              expiration: { maxEntries: 8, maxAgeSeconds: 60 * 60 * 24 * 90 },
               cacheableResponse: { statuses: [0, 200] },
               rangeRequests: true,
+            },
+          },
+          {
+            urlPattern: /\/app-config\.json$/,
+            handler: 'NetworkFirst',
+            options: {
+              cacheName: 'app-config',
+              expiration: { maxEntries: 2, maxAgeSeconds: 60 * 60 * 24 * 7 },
+              cacheableResponse: { statuses: [0, 200] },
             },
           },
         ],

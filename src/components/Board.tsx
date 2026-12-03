@@ -6,7 +6,7 @@
  * viewport units, so it never breaks between a 320px phone, a tablet in
  * landscape, and an ultrawide monitor. The side panels scroll; the board does not.
  */
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Chess, type Square } from 'chess.js';
 import { Chessground } from '@lichess-org/chessground';
 import type { Api as ChessgroundApi } from '@lichess-org/chessground/api';
@@ -112,6 +112,8 @@ export function Board(props: BoardProps): React.JSX.Element {
   const [size, setSize] = useState(360);
   const sizeRef = useRef(size);
   const theme = useSettings((s) => s.theme);
+  const showCoordinates = useSettings((s) => s.showCoordinates);
+  const showMoveHints = useSettings((s) => s.showMoveHints);
   const [pendingPromo, setPendingPromo] = useState<{ from: CgKey; to: CgKey; color: Color } | null>(null);
   const fenRef = useRef(fen);
   fenRef.current = fen;
@@ -180,7 +182,7 @@ export function Board(props: BoardProps): React.JSX.Element {
       fen,
       orientation: cgColor(orientation),
       turnColor: cgColor(turn ?? orientation),
-      coordinates: true,
+      coordinates: showCoordinates,
       viewOnly,
       highlight: { lastMove: true, check: true },
       animation: { enabled: animationDuration >= 70, duration: animationDuration },
@@ -205,7 +207,7 @@ export function Board(props: BoardProps): React.JSX.Element {
         free: false,
         color: viewOnly ? undefined : turn ? cgColor(turn) : undefined,
         dests: new Map(),
-        showDests: true,
+        showDests: !viewOnly && showMoveHints,
         events: {
           after: (from, to) => {
             // Clear immediately so a rejected move snaps back.
@@ -239,6 +241,10 @@ export function Board(props: BoardProps): React.JSX.Element {
   }, []);
 
   // --- apply prop changes ------------------------------------------------
+  useLayoutEffect(() => {
+    apiRef.current?.redrawAll();
+  }, [size]);
+
   useEffect(() => {
     apiRef.current?.set({
       fen,
@@ -246,6 +252,14 @@ export function Board(props: BoardProps): React.JSX.Element {
       turnColor: cgColor(turn ?? orientation),
     });
   }, [fen, orientation, turn]);
+
+  useEffect(() => {
+    setPendingPromo(null);
+  }, [fen, viewOnly]);
+
+  useEffect(() => {
+    apiRef.current?.set({ coordinates: showCoordinates });
+  }, [showCoordinates]);
 
   useEffect(() => {
     apiRef.current?.set({
@@ -263,11 +277,36 @@ export function Board(props: BoardProps): React.JSX.Element {
         free: false,
         color: viewOnly ? undefined : turn ? cgColor(turn) : undefined,
         dests: viewOnly ? new Map() : toDests(dests),
-        showDests: !viewOnly,
+        showDests: !viewOnly && showMoveHints,
       },
       viewOnly,
     });
-  }, [dests, turn, viewOnly]);
+  }, [dests, turn, viewOnly, showMoveHints]);
+
+  const cancelPromo = useCallback(() => {
+    setPendingPromo(null);
+    apiRef.current?.set({
+      fen,
+      movable: {
+        free: false,
+        color: viewOnly ? undefined : turn ? cgColor(turn) : undefined,
+        dests: viewOnly ? new Map() : toDests(dests),
+        showDests: !viewOnly && showMoveHints,
+      },
+    });
+  }, [fen, viewOnly, turn, dests, showMoveHints]);
+
+  useEffect(() => {
+    if (!pendingPromo) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        cancelPromo();
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [pendingPromo, cancelPromo]);
 
   const autoShapes = useMemo(
     () =>
@@ -298,7 +337,12 @@ export function Board(props: BoardProps): React.JSX.Element {
       >
         <div className="cg-wrap" ref={cgRef} style={{ width: size, height: size }} />
         {pendingPromo ? (
-          <div className="promo-overlay">
+          <div
+            className="promo-overlay"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) cancelPromo();
+            }}
+          >
             <div className="promo-dialog">
               <p className="promo-dialog__title">成る駒を選択</p>
               <div className="promo-dialog__pieces">
@@ -326,10 +370,7 @@ export function Board(props: BoardProps): React.JSX.Element {
                 type="button"
                 className="btn btn--sm btn--ghost"
                 style={{ marginTop: 6 }}
-                onClick={() => {
-                  setPendingPromo(null);
-                  apiRef.current?.set({ fen });
-                }}
+                onClick={cancelPromo}
               >
                 キャンセル
               </button>

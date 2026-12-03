@@ -134,7 +134,7 @@ export const LESSONS: Lesson[] = [
     task: {
       fen: '6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1',
       prompt: '白のルークを a8 へ進めてチェックメイトしてください。',
-      accept: ['Ra8#', 'Ra8'],
+      accept: ['Ra8#'],
       explain: '最奥段にルークが入ると、自軍の歩兵に前方を塞がれた黒キングは逃げ場がありません。',
     },
     quiz: [
@@ -188,7 +188,7 @@ export const LESSONS: Lesson[] = [
       { heading: 'ピンされた駒を攻める', lines: ['動けない駒は味方のポーンや小駒でさらに圧力をかけると確実に討ち取れます。'] },
     ],
     task: {
-      fen: '4k3/4q3/8/8/8/8/4PPPP/R5K1 w - - 0 1',
+      fen: '4k3/4q3/8/8/8/8/5PPP/R5K1 w - - 0 1',
       prompt: '白のルークを e1 へ動かし、黒のクイーンをキングに対してピンしてください。',
       accept: ['Re1'],
       explain: 'e列のルークの睨みにより、黒クイーンはキングを守るため動くことができません。',
@@ -243,9 +243,9 @@ export const LESSONS: Lesson[] = [
       { heading: 'ダブルチェックの絶対性', lines: ['動いた駒と背後の駒の両方から同時に王手がかかる形です。', '相手は合駒も駒取りも効かず、キングを逃がす以外の選択肢がありません。'] },
     ],
     task: {
-      fen: '4k3/3q4/8/4N3/8/8/4PPPP/4R1K1 w - - 0 1',
+      fen: '4k3/3q4/8/4N3/8/8/5PPP/4R1K1 w - - 0 1',
       prompt: '白のナイトで d7 の黒クイーンを取り、同時に背後のルークの利きを通してください。',
-      accept: ['Nxd7'],
+      accept: ['Nxd7+'],
       explain: 'ナイトで大駒を取りつつ、背後のルークからも痛烈な圧力をかけます。',
     },
     quiz: [
@@ -540,7 +540,7 @@ export const LESSONS: Lesson[] = [
       { heading: '悪手の分岐点を特定する', lines: ['評価値が大きく落ちた手を特定し、「なぜその手を指したのか」「本来の最善手は何だったのか」を検討します。'] },
     ],
     task: {
-      fen: 'rnbqk1nr/pppp1ppp/8/b7/4P3/2P5/PP1P1PPP/RNBQKBNR w KQkq - 0 1',
+      fen: 'r1bqk1nr/ppp2ppp/8/b7/4P3/2P5/PP1P1PPP/RNBQKBNR w KQkq - 0 1',
       prompt: '検討画面でよくある見落としです。Qa4+ を指して王手とビショップ捕獲を両立させてください。',
       accept: ['Qa4+'],
       explain: '浮いている駒を見逃さず、確実に捉える感覚を身につけます。',
@@ -571,9 +571,9 @@ export const LESSONS: Lesson[] = [
       { heading: '要素4：ポーン構造', lines: ['弱点となるマスやオープンファイル、パスポーンの有無が長期的な有利不利を決定します。'] },
     ],
     task: {
-      fen: '4k3/4r3/8/8/8/4R3/4K3/8 w - - 0 1',
-      prompt: '駒得した後の定石です。Rxe7+ でルークを交換し、勝利を確実にしてください。',
-      accept: ['Rxe7+', 'Rxe7'],
+      fen: '4k3/4r3/8/P7/8/4R3/4K3/8 w - - 0 1',
+      prompt: '駒得した後の定石です。Rxe7+ でルークを交換し、パスポーンの昇格で勝利を確実にしてください。',
+      accept: ['Rxe7+'],
       explain: '有利な側は駒を積極的に交換して局面を単純化することで、安全に勝ち切ることができます。',
     },
     quiz: [
