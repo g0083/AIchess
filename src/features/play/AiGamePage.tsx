@@ -1,19 +1,24 @@
 /**
- * The AI game screen: board, clock, move list, and a post-game review.
+ * The AI game screen: board, clock, move list, opening badge, and a post-game review.
  */
 import { useEffect, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { GameView } from '../../components/GameView';
 import { MoveList } from '../../components/MoveList';
 import { Dialog } from '../../components/ui';
 import { useSession, type GradedMove, type MoveGrade } from '../../chess/session';
 import { clockById } from '../../chess/clock';
 import { useSettings, playerName } from '../../store/settings';
-import { getLevel, levelName } from '../../ai/profile';
+import { getLevel, levelName, type LevelId } from '../../ai/profile';
 import { gradeGame, summariseReview } from '../../chess/review';
 import { useProgress } from '../../store/progress';
 import { useArchive, buildPgn } from '../../store/archive';
+import * as OpeningsModule from '../../content/openings';
 import type { Color } from '../../chess/rules';
+
+const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+
+const HIGH_LEVELS: ReadonlySet<LevelId> = new Set(['advanced', 'master', 'maximum']);
 
 const GRADE_LABEL: Record<MoveGrade, string> = {
   best: '最善手',
@@ -23,14 +28,68 @@ const GRADE_LABEL: Record<MoveGrade, string> = {
   blunder: '大悪手',
 };
 
+interface OpeningMatch {
+  id: string;
+  name: string;
+  lineName?: string;
+  eco?: string;
+}
+
+function detectOpeningSafe(movesSans: string[]): OpeningMatch | null {
+  const fn = (
+    OpeningsModule as { detectOpening?: (sans: string[]) => OpeningMatch | null }
+  ).detectOpening;
+  if (typeof fn === 'function') {
+    return fn(movesSans);
+  }
+  if (movesSans.length === 0) return null;
+  let best: { match: OpeningMatch; len: number } | null = null;
+  for (const op of OpeningsModule.OPENINGS) {
+    for (const line of op.lines) {
+      if (line.moves.length === 0 || movesSans.length < line.moves.length) continue;
+      let ok = true;
+      for (let i = 0; i < line.moves.length; i++) {
+        if (movesSans[i] !== line.moves[i]) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok && (!best || line.moves.length > best.len)) {
+        best = { match: { id: op.id, name: op.name }, len: line.moves.length };
+      }
+    }
+  }
+  return best ? best.match : null;
+}
+
+function triggerAchievement(id: string): void {
+  const state = useProgress.getState() as {
+    unlockAchievement?: (achievementId: string) => void;
+    grantAchievement?: (achievementId: string) => boolean;
+  };
+  if (typeof state.unlockAchievement === 'function') {
+    state.unlockAchievement(id);
+  } else {
+    state.grantAchievement?.(id);
+  }
+}
+
 export function AiGamePage(): React.JSX.Element {
   const nav = useNavigate();
+  const location = useLocation();
   const ai = useSettings((s) => s.ai);
   const clockPresetId = useSettings((s) => s.clockPresetId);
   const confirmResign = useSettings((s) => s.confirmResign);
   const name = useSettings((s) => s.displayName);
   const addGame = useProgress((s) => s.addGame);
   const saveGame = useArchive((s) => s.save);
+
+  const startFen = useMemo(() => {
+    const raw = (location.state as { startFen?: unknown } | null)?.startFen;
+    return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : undefined;
+  }, [location.state]);
+
+  const isCustomStart = Boolean(startFen && startFen !== START_FEN);
 
   // Resolve the side once: the engine must not flip sides mid-game.
   const mySide: Color = useMemo<Color>(() => {
@@ -48,6 +107,7 @@ export function AiGamePage(): React.JSX.Element {
   const levelLabel = levelName(ai.level);
 
   const session = useSession({
+    initialFen: startFen,
     clock: clockCfg,
     humanColor: mySide,
     ai,
@@ -55,6 +115,11 @@ export function AiGamePage(): React.JSX.Element {
       setFinished({ winner: res.winner ?? 'draw' });
     },
   });
+
+  const opening = useMemo(() => {
+    if (isCustomStart) return null;
+    return detectOpeningSafe(session.moves.map((m) => m.san));
+  }, [isCustomStart, session.moves]);
 
   // Start the clock as soon as the board exists.
   useEffect(() => {
@@ -68,6 +133,9 @@ export function AiGamePage(): React.JSX.Element {
     const won = finished.winner === mySide;
     if (won) {
       useProgress.getState().grantAchievement('first-win');
+      if (HIGH_LEVELS.has(ai.level)) {
+        triggerAchievement('beat-advanced');
+      }
     }
     useProgress.setState((s) => ({
       aiRating: Math.max(
@@ -90,14 +158,21 @@ export function AiGamePage(): React.JSX.Element {
         result,
         moves: session.moves.map((m) => m.san),
         timeControl: clockPresetId,
+        fen: isCustomStart ? startFen : undefined,
       }),
       moves: session.moves.map((m) => m.san),
     });
     const controller = new AbortController();
-    if (ai.blunderDetection) {
+    if (ai.blunderDetection && !isCustomStart) {
       setReview({ moves: [], pending: true });
       void gradeGame(session.moves, ai, mySide, controller.signal).then((r) => {
-        if (!controller.signal.aborted) setReview(r);
+        if (controller.signal.aborted) return;
+        setReview(r);
+        const humanMoves = r.moves.filter((m) => m.color === mySide);
+        const humanBlunders = humanMoves.filter((m) => m.grade === 'blunder');
+        if (won && humanMoves.length > 0 && humanBlunders.length === 0) {
+          triggerAchievement('no-blunder');
+        }
       });
     } else {
       setReview({ moves: session.moves, pending: false });
@@ -120,6 +195,20 @@ export function AiGamePage(): React.JSX.Element {
     }
   };
 
+  const bannerNode =
+    opening || isCustomStart ? (
+      <div className="board-tools board-tools--wrap">
+        {opening ? (
+          <span className="badge badge--brass">
+            定石: {opening.eco ? `${opening.eco} ` : ''}
+            {opening.name}
+            {opening.lineName ? `（${opening.lineName}）` : ''}
+          </span>
+        ) : null}
+        {isCustomStart ? <span className="badge badge--ink">カスタム開始局面</span> : null}
+      </div>
+    ) : undefined;
+
   return (
     <>
       <GameView
@@ -128,6 +217,7 @@ export function AiGamePage(): React.JSX.Element {
         onFlip={() => setOrientation((o) => (o === 'w' ? 'b' : 'w'))}
         youAre={mySide}
         showEval={ai.hintLevel > 0}
+        banner={bannerNode}
         white={{
           name: mySide === 'w' ? playerName(name) : `AI ${levelLabel}`,
           sub: mySide === 'w' ? 'あなた' : `約${spec.elo}`,

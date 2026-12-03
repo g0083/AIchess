@@ -17,6 +17,7 @@ interface State {
   whiteName: string;
   blackName: string;
   dualClock: boolean;
+  tabletop: boolean;
 }
 
 type ConfirmAction = 'resign' | 'draw' | 'exit' | null;
@@ -28,6 +29,7 @@ export function LocalGamePage(): React.JSX.Element {
   const whiteName = state.whiteName ?? '白';
   const blackName = state.blackName ?? '黒';
   const dualClock = state.dualClock ?? true;
+  const tabletop = state.tabletop ?? false;
 
   const clockPresetId = useSettings((s) => s.clockPresetId);
   const confirmResign = useSettings((s) => s.confirmResign);
@@ -66,12 +68,12 @@ export function LocalGamePage(): React.JSX.Element {
   }, [session.ply, clockPaused, session.clock]);
 
   useEffect(() => {
-    if (!autoFlip || session.result.over) return;
+    if (!autoFlip || tabletop || session.result.over) return;
     const timer = window.setTimeout(() => {
       setOrientation(session.turn);
     }, 350);
     return () => window.clearTimeout(timer);
-  }, [autoFlip, session.turn, session.result.over]);
+  }, [autoFlip, tabletop, session.turn, session.result.over]);
 
   useEffect(() => {
     if (!finished || saved) return;
@@ -111,91 +113,95 @@ export function LocalGamePage(): React.JSX.Element {
     }
   };
 
+  const gameView = (
+    <GameView
+      session={session}
+      orientation={orientation}
+      onFlip={() => setOrientation((o) => (o === 'w' ? 'b' : 'w'))}
+      youAre={null}
+      showClocks={dualClock}
+      allowHint={false}
+      white={{ name: whiteName, sub: '先手', tint: 'w' }}
+      black={{ name: blackName, sub: '後手', tint: 'b' }}
+      panel={
+        <div className="card card--pad">
+          <h3 className="card__title">指し手</h3>
+          <MoveList moves={session.moves} cursor={session.cursor} onSelect={session.setCursor} />
+        </div>
+      }
+      actions={
+        <div className="board-tools board-tools--wrap">
+          {dualClock ? (
+            <button
+              type="button"
+              className={`btn btn--sm${clockPaused ? ' btn--primary' : ''}`}
+              disabled={session.result.over}
+              onClick={() => {
+                if (clockPaused) {
+                  session.clock?.resume(session.turn);
+                  session.refreshClock();
+                  setClockPaused(false);
+                } else {
+                  session.clock?.pause();
+                  session.refreshClock();
+                  setClockPaused(true);
+                }
+              }}
+            >
+              {clockPaused ? '再開' : '一時停止'}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="btn btn--sm"
+            disabled={session.result.over}
+            onClick={() => {
+              if (confirmResign) {
+                setConfirmAction('resign');
+              } else {
+                session.resign();
+              }
+            }}
+          >
+            投了
+          </button>
+          <button
+            type="button"
+            className="btn btn--sm"
+            onClick={() => setConfirmAction('draw')}
+            disabled={session.result.over}
+          >
+            引き分け
+          </button>
+          <button
+            type="button"
+            className="btn btn--sm"
+            onClick={() => session.undo()}
+            disabled={session.ply === 0 || session.result.over}
+          >
+            1手戻す
+          </button>
+          <button
+            type="button"
+            className="btn btn--sm"
+            onClick={() => {
+              if (!session.result.over && session.ply > 0) {
+                setConfirmAction('exit');
+              } else {
+                nav('/play/local');
+              }
+            }}
+          >
+            やめる
+          </button>
+        </div>
+      }
+    />
+  );
+
   return (
     <>
-      <GameView
-        session={session}
-        orientation={orientation}
-        onFlip={() => setOrientation((o) => (o === 'w' ? 'b' : 'w'))}
-        youAre={null}
-        showClocks={dualClock}
-        allowHint={false}
-        white={{ name: whiteName, sub: '先手', tint: 'w' }}
-        black={{ name: blackName, sub: '後手', tint: 'b' }}
-        panel={
-          <div className="card card--pad">
-            <h3 className="card__title">指し手</h3>
-            <MoveList moves={session.moves} cursor={session.cursor} onSelect={session.setCursor} />
-          </div>
-        }
-        actions={
-          <div className="board-tools board-tools--wrap">
-            {dualClock ? (
-              <button
-                type="button"
-                className={`btn btn--sm${clockPaused ? ' btn--primary' : ''}`}
-                disabled={session.result.over}
-                onClick={() => {
-                  if (clockPaused) {
-                    session.clock?.resume(session.turn);
-                    session.refreshClock();
-                    setClockPaused(false);
-                  } else {
-                    session.clock?.pause();
-                    session.refreshClock();
-                    setClockPaused(true);
-                  }
-                }}
-              >
-                {clockPaused ? '再開' : '一時停止'}
-              </button>
-            ) : null}
-            <button
-              type="button"
-              className="btn btn--sm"
-              disabled={session.result.over}
-              onClick={() => {
-                if (confirmResign) {
-                  setConfirmAction('resign');
-                } else {
-                  session.resign();
-                }
-              }}
-            >
-              投了
-            </button>
-            <button
-              type="button"
-              className="btn btn--sm"
-              onClick={() => setConfirmAction('draw')}
-              disabled={session.result.over}
-            >
-              引き分け
-            </button>
-            <button
-              type="button"
-              className="btn btn--sm"
-              onClick={() => session.undo()}
-              disabled={session.ply === 0 || session.result.over}
-            >
-              1手戻す
-            </button>
-            <button
-              type="button"
-              className="btn btn--sm"
-              onClick={() => {
-                if (!session.result.over && session.ply > 0) {
-                  setConfirmAction('exit');
-                } else {
-                  nav('/play/local');
-                }
-              }}
-            >
-              やめる
-            </button>
-          </div>
-        }
-      />
+      {tabletop ? <div className="game-shell--tabletop">{gameView}</div> : gameView}
 
       <Dialog
         open={confirmAction !== null}

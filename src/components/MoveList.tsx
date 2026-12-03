@@ -4,6 +4,8 @@
  */
 import { useEffect, useRef } from 'react';
 import type { GradedMove } from '../chess/session';
+import { formatSan } from '../chess/notation';
+import { useSettings, type NotationLang } from '../store/settings';
 
 export function MoveList({
   moves,
@@ -16,6 +18,7 @@ export function MoveList({
   onSelect: (index: number) => void;
 }): React.JSX.Element {
   const listRef = useRef<HTMLDivElement | null>(null);
+  const notationLang = useSettings((s) => s.notationLang);
 
   // Scroll only inside the move list container so the board never scrolls out of view.
   useEffect(() => {
@@ -48,9 +51,21 @@ export function MoveList({
     rows.push(
       <div className="movelist__row" key={moveNo}>
         <span className="movelist__num">{moveNo}.</span>
-        <MoveButton move={w} index={i + 1} cursor={cursor} onSelect={onSelect} />
+        <MoveButton
+          move={w}
+          index={i + 1}
+          cursor={cursor}
+          notationLang={notationLang}
+          onSelect={onSelect}
+        />
         {b ? (
-          <MoveButton move={b} index={i + 2} cursor={cursor} onSelect={onSelect} />
+          <MoveButton
+            move={b}
+            index={i + 2}
+            cursor={cursor}
+            notationLang={notationLang}
+            onSelect={onSelect}
+          />
         ) : (
           <span className="movelist__move movelist__move--empty" />
         )}
@@ -76,11 +91,13 @@ function MoveButton({
   move,
   index,
   cursor,
+  notationLang,
   onSelect,
 }: {
   move: GradedMove;
   index: number;
   cursor: number;
+  notationLang: NotationLang;
   onSelect: (i: number) => void;
 }): React.JSX.Element {
   const isCurrent = cursor === index;
@@ -91,7 +108,7 @@ function MoveButton({
       aria-current={isCurrent}
       onClick={() => onSelect(index)}
     >
-      {move.san}
+      {formatSan(move.san, notationLang)}
     </button>
   );
 }

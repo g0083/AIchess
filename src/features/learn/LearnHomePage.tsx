@@ -20,6 +20,7 @@ import type { Color } from '../../chess/rules';
 import { useProgress, dueCards, todayKey } from '../../store/progress';
 import { PuzzBoard } from './PuzzBoard';
 import { LessonPlayer } from './LessonPlayer';
+import { EndgameTrainerPage } from './EndgameTrainerPage';
 
 const DIFFICULTY_LABELS: Record<1 | 2 | 3, string> = {
   1: '初級',
@@ -53,6 +54,7 @@ export function LearnHomePage(): React.JSX.Element {
       <Route path="daily" element={<PuzzlesRoute daily />} />
       <Route path="glossary" element={<GlossaryPage />} />
       <Route path="openings" element={<OpeningsPage />} />
+      <Route path="endgame" element={<EndgameTrainerPage />} />
     </Routes>
   );
 }
@@ -135,6 +137,12 @@ function LearnIndex(): React.JSX.Element {
             icon={ICONS.info}
             title="定石トレーナー"
             desc="盤面で指しながら手順と狙いを覚えます。"
+          />
+          <TrainCard
+            to="/learn/endgame"
+            icon={ICONS.trophy}
+            title="終盤トレーニング"
+            desc="基本メイトや重要終盤をAI相手に実戦練習します。"
           />
           <TrainCard
             to="/learn/glossary"

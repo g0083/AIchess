@@ -28,6 +28,7 @@ interface ArchiveState {
   loaded: boolean;
   hydrate: () => Promise<void>;
   save: (g: Omit<ArchivedGame, 'id'>) => void;
+  importGames: (games: ArchivedGame[]) => Promise<void>;
   toggleFavourite: (id: string) => void;
   remove: (id: string) => void;
   setTags: (id: string, tags: string[]) => void;
@@ -40,6 +41,54 @@ let hydratePromise: Promise<void> | null = null;
 
 function persistNow(games: ArchivedGame[]) {
   void idbSet(KEY, { games: games.slice(0, MAX_GAMES) });
+}
+
+function isValidMode(mode: unknown): mode is GameMode {
+  return mode === 'ai' || mode === 'local' || mode === 'p2p' || mode === 'analysis';
+}
+
+function sanitizeArchivedGame(raw: unknown): ArchivedGame | null {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+  const g = raw as Record<string, unknown>;
+  if (
+    typeof g.id !== 'string' ||
+    !g.id.trim() ||
+    !isValidMode(g.mode) ||
+    typeof g.date !== 'string' ||
+    typeof g.white !== 'string' ||
+    typeof g.black !== 'string' ||
+    typeof g.result !== 'string' ||
+    typeof g.pgn !== 'string' ||
+    !Array.isArray(g.moves)
+  ) {
+    return null;
+  }
+  const moves = g.moves.filter((m): m is string => typeof m === 'string');
+  const entry: ArchivedGame = {
+    id: g.id,
+    mode: g.mode,
+    date: g.date,
+    white: g.white,
+    black: g.black,
+    result: g.result,
+    pgn: g.pgn,
+    moves,
+  };
+  if (typeof g.won === 'boolean') entry.won = g.won;
+  if (typeof g.favourite === 'boolean') entry.favourite = g.favourite;
+  if (Array.isArray(g.tags)) {
+    entry.tags = g.tags.filter((t): t is string => typeof t === 'string');
+  }
+  return entry;
+}
+
+function compareDateDesc(a: ArchivedGame, b: ArchivedGame): number {
+  const ta = Date.parse(a.date);
+  const tb = Date.parse(b.date);
+  if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) {
+    return tb - ta;
+  }
+  return b.date.localeCompare(a.date);
 }
 
 export const useArchive = create<ArchiveState>()((set, get) => ({
@@ -76,6 +125,26 @@ export const useArchive = create<ArchiveState>()((set, get) => ({
     } else {
       void get().hydrate();
     }
+  },
+
+  importGames: async (incoming) => {
+    if (!Array.isArray(incoming)) return;
+    if (!get().loaded) {
+      await get().hydrate();
+    }
+    const byId = new Map<string, ArchivedGame>();
+    for (const existing of get().games) {
+      byId.set(existing.id, existing);
+    }
+    for (const raw of incoming) {
+      const valid = sanitizeArchivedGame(raw);
+      if (valid && !byId.has(valid.id)) {
+        byId.set(valid.id, valid);
+      }
+    }
+    const merged = Array.from(byId.values()).sort(compareDateDesc).slice(0, MAX_GAMES);
+    set({ games: merged, loaded: true });
+    await idbSet(KEY, { games: merged });
   },
 
   toggleFavourite: (id) => {

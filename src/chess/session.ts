@@ -31,6 +31,8 @@ export interface GradedMove extends MoveRecord {
 
 export interface SessionOptions {
   fen?: string;
+  /** Optional starting FEN for custom or handicap games; preserved across reset(). */
+  initialFen?: string;
   clock?: ClockConfig;
   /** Which side the human controls. */
   humanColor?: Color;
@@ -54,8 +56,21 @@ function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+function resolveInitialFen(initialFen?: string, fen?: string): string {
+  const raw = initialFen?.trim() || fen?.trim();
+  if (!raw) return START;
+  try {
+    return new Chess(raw).fen();
+  } catch {
+    return START;
+  }
+}
+
 export function useSession(opts: SessionOptions) {
-  const chessRef = useRef(new Chess(opts.fen ?? START));
+  const resolvedStartFen = resolveInitialFen(opts.initialFen, opts.fen);
+  const initialFenRef = useRef(resolvedStartFen);
+  initialFenRef.current = resolvedStartFen;
+  const chessRef = useRef(new Chess(resolvedStartFen));
   const startFenRef = useRef(chessRef.current.fen());
   const [clockInstance, setClockInstance] = useState<Clock | null>(() =>
     opts.clock ? new Clock(opts.clock) : null,
@@ -249,7 +264,8 @@ export function useSession(opts: SessionOptions) {
       generationRef.current += 1;
       engineRef.current?.stop();
       pausedForEngineRef.current = false;
-      chessRef.current = new Chess(newFen ?? START);
+      const targetFen = newFen?.trim() ? resolveInitialFen(newFen) : initialFenRef.current;
+      chessRef.current = new Chess(targetFen);
       startFenRef.current = chessRef.current.fen();
       agreedRef.current = {};
       movesRef.current = [];
@@ -458,6 +474,7 @@ export function useSession(opts: SessionOptions) {
 
   return {
     fen,
+    startFen: startFenRef.current,
     displayFen,
     displayInCheck,
     turn,

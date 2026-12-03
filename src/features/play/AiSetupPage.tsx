@@ -1,34 +1,144 @@
 /**
- * AI match setup: difficulty, personality, side, clock, engine, hints.
+ * AI match setup: difficulty, personality, side, clock, engine, hints, and starting position.
  * Every control writes straight into the persisted settings store.
  */
-import { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useEffect, useMemo, useState } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
+import { Chess } from 'chess.js';
 import { useSettings } from '../../store/settings';
 import { LEVELS, PERSONALITIES, getLevel, levelName, type LevelId } from '../../ai/profile';
 import { CLOCK_PRESETS } from '../../chess/clock';
 import { Icon, ICONS, Field, Segmented, Slider, Switch } from '../../components/ui';
 import { useToast } from '../../components/Toast';
 
+type StartMode = 'standard' | 'handicap' | 'custom';
+type HandicapId = 'pawn' | 'knight' | 'rook' | 'queen';
+
+const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+
+interface HandicapPreset {
+  id: HandicapId;
+  label: string;
+  noteWhiteHuman: string;
+  noteBlackHuman: string;
+  /** FEN when human is White (AI drops a Black piece). */
+  blackDroppedFen: string;
+  /** FEN when human is Black (AI drops a White piece). */
+  whiteDroppedFen: string;
+}
+
+const HANDICAP_PRESETS: HandicapPreset[] = [
+  {
+    id: 'pawn',
+    label: 'ポーン落ち',
+    noteWhiteHuman: 'AI側（黒）の f7 ポーンを落として開始します。',
+    noteBlackHuman: 'AI側（白）の f2 ポーンを落として開始します。',
+    blackDroppedFen: 'rnbqkbnr/ppppp1pp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+    whiteDroppedFen: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPP1PP/RNBQKBNR w KQkq - 0 1',
+  },
+  {
+    id: 'knight',
+    label: 'ナイト落ち',
+    noteWhiteHuman: 'AI側（黒）の b8 ナイトを落として開始します。',
+    noteBlackHuman: 'AI側（白）の b1 ナイトを落として開始します。',
+    blackDroppedFen: 'r1bqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+    whiteDroppedFen: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/R1BQKBNR w KQkq - 0 1',
+  },
+  {
+    id: 'rook',
+    label: 'ルーク落ち',
+    noteWhiteHuman: 'AI側（黒）の a8 ルークを落として開始します。',
+    noteBlackHuman: 'AI側（白）の a1 ルークを落として開始します。',
+    blackDroppedFen: '1nbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQk - 0 1',
+    whiteDroppedFen: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/1NBQKBNR w Kkq - 0 1',
+  },
+  {
+    id: 'queen',
+    label: 'クイーン落ち',
+    noteWhiteHuman: 'AI側（黒）の d8 クイーンを落として開始します。',
+    noteBlackHuman: 'AI側（白）の d1 クイーンを落として開始します。',
+    blackDroppedFen: 'rnb1kbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+    whiteDroppedFen: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNB1KBNR w KQkq - 0 1',
+  },
+];
+
+function validateFen(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    return new Chess(trimmed).fen();
+  } catch {
+    return null;
+  }
+}
+
 export function AiSetupPage(): React.JSX.Element {
   const nav = useNavigate();
+  const location = useLocation();
   const toast = useToast();
   const ai = useSettings((s) => s.ai);
   const setAi = useSettings((s) => s.setAi);
   const fullEngineReady = useSettings((s) => s.fullEngineReady);
   const clockPresetId = useSettings((s) => s.clockPresetId);
   const setSetting = useSettings((s) => s.set);
+
+  const incomingStartFen = useMemo(() => {
+    const raw = (location.state as { startFen?: unknown } | null)?.startFen;
+    return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : undefined;
+  }, [location.state]);
+
   const [showCustom, setShowCustom] = useState(ai.level === 'custom');
+  const [startMode, setStartMode] = useState<StartMode>(() =>
+    incomingStartFen ? 'custom' : 'standard',
+  );
+  const [handicapId, setHandicapId] = useState<HandicapId>('pawn');
+  const [customFen, setCustomFen] = useState<string>(() => incomingStartFen ?? START_FEN);
+
+  useEffect(() => {
+    if (!incomingStartFen) return;
+    setStartMode('custom');
+    setCustomFen(incomingStartFen);
+  }, [incomingStartFen]);
 
   const spec = getLevel(ai.level);
   const needsFull = spec.needsFullEngine && !fullEngineReady;
+
+  const selectedHandicap = useMemo(
+    () => HANDICAP_PRESETS.find((p) => p.id === handicapId) ?? HANDICAP_PRESETS[0],
+    [handicapId],
+  );
+
+  const customFenValid = useMemo(() => validateFen(customFen) !== null, [customFen]);
 
   const start = () => {
     if (needsFull) {
       toast.error('このレベルにはフル版エンジン（99MB）が必要です。設定画面からダウンロードしてください。');
       return;
     }
-    nav('/play/ai/game');
+
+    if (startMode === 'standard') {
+      nav('/play/ai/game');
+      return;
+    }
+
+    if (startMode === 'handicap') {
+      if (ai.side === 'random') {
+        setAi({ side: 'white' });
+      }
+      const startFen =
+        ai.side === 'black'
+          ? selectedHandicap.whiteDroppedFen
+          : selectedHandicap.blackDroppedFen;
+      nav('/play/ai/game', { state: { startFen } });
+      return;
+    }
+
+    const validated = validateFen(customFen);
+    if (!validated) {
+      toast.error('カスタムFENの形式が正しくありません。');
+      return;
+    }
+    nav('/play/ai/game', { state: { startFen: validated } });
   };
 
   return (
@@ -36,7 +146,7 @@ export function AiSetupPage(): React.JSX.Element {
       <div className="page__head">
         <h1 className="page__title">AI対戦の設定</h1>
         <p className="page__lede">
-          強さだけでなく、性格やヒント、エンジンまで細かく指定できます。
+          強さだけでなく、性格や開始局面、ヒント、エンジンまで細かく指定できます。
         </p>
       </div>
 
@@ -91,6 +201,63 @@ export function AiSetupPage(): React.JSX.Element {
         </div>
       </section>
 
+      <section className="card card--pad" style={{ marginBottom: 'var(--sp-4)' }}>
+        <h2 className="card__title">開始局面</h2>
+        <Field label="開始方法">
+          <Segmented
+            value={startMode}
+            onChange={(v) => setStartMode(v)}
+            options={[
+              { value: 'standard', label: '通常開始' },
+              { value: 'handicap', label: '駒落ち' },
+              { value: 'custom', label: 'カスタム FEN' },
+            ]}
+          />
+        </Field>
+
+        {startMode === 'handicap' ? (
+          <>
+            <Field
+              label="落とす駒（ハンディキャップ）"
+              hint={
+                ai.side === 'black'
+                  ? selectedHandicap.noteBlackHuman
+                  : ai.side === 'random'
+                    ? `${selectedHandicap.noteWhiteHuman}（手番がランダムの場合は先手・白固定で開始します）`
+                    : selectedHandicap.noteWhiteHuman
+              }
+            >
+              <Segmented
+                value={handicapId}
+                onChange={(v) => setHandicapId(v)}
+                options={HANDICAP_PRESETS.map((p) => ({
+                  value: p.id,
+                  label: p.label,
+                }))}
+              />
+            </Field>
+          </>
+        ) : null}
+
+        {startMode === 'custom' ? (
+          <Field
+            label="カスタム FEN"
+            hint={
+              customFenValid
+                ? '指定した局面からAI対戦を開始します。'
+                : '有効なFEN文字列を入力してください。'
+            }
+          >
+            <input
+              className="input input--mono"
+              value={customFen}
+              onChange={(e) => setCustomFen(e.target.value)}
+              placeholder={START_FEN}
+              aria-label="カスタム FEN"
+            />
+          </Field>
+        ) : null}
+      </section>
 
       <section className="card card--pad" style={{ marginBottom: 'var(--sp-4)' }}>
         <h2 className="card__title">対戦の条件</h2>

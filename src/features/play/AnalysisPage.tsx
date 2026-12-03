@@ -1,9 +1,11 @@
 /**
  * Analysis board: load a FEN or a PGN, then study the position.
- * The engine runs continuously and the evaluation updates live.
+ * Supports live evaluation, full-game review, variation branching,
+ * opening detection, AI coach explanations, and launching an AI game
+ * from the current board position.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useLocation, useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { Chess } from 'chess.js';
 import { Board } from '../../components/Board';
 import { MoveList, PlyNav } from '../../components/MoveList';
@@ -11,11 +13,103 @@ import { Field, Icon, ICONS } from '../../components/ui';
 import { useSettings } from '../../store/settings';
 import { buildPgn } from '../../store/archive';
 import { Engine, evalLabelJa, evalToRatio, latestByPv } from '../../ai/stockfish';
+import { gradeGame } from '../../chess/review';
+import { explainMove } from '../../chess/coach';
+import * as OpeningsModule from '../../content/openings';
 import { useToast } from '../../components/Toast';
-import type { GradedMove } from '../../chess/session';
+import type { GradedMove, MoveGrade } from '../../chess/session';
 import type { Color } from '../../chess/rules';
 
 const START = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+
+const GRADE_LABEL: Record<MoveGrade, string> = {
+  best: '最善手',
+  good: '好手',
+  inaccuracy: '疑問手',
+  mistake: '悪手',
+  blunder: '大悪手',
+};
+
+interface OpeningMatch {
+  id: string;
+  name: string;
+  lineName?: string;
+  eco?: string;
+}
+
+function detectOpeningSafe(movesSans: string[]): OpeningMatch | null {
+  const fn = (
+    OpeningsModule as { detectOpening?: (sans: string[]) => OpeningMatch | null }
+  ).detectOpening;
+  if (typeof fn === 'function') {
+    return fn(movesSans);
+  }
+  if (movesSans.length === 0) return null;
+  let best: { match: OpeningMatch; len: number } | null = null;
+  for (const op of OpeningsModule.OPENINGS) {
+    for (const line of op.lines) {
+      if (line.moves.length === 0 || movesSans.length < line.moves.length) continue;
+      let ok = true;
+      for (let i = 0; i < line.moves.length; i++) {
+        if (movesSans[i] !== line.moves[i]) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok && (!best || line.moves.length > best.len)) {
+        best = { match: { id: op.id, name: op.name }, len: line.moves.length };
+      }
+    }
+  }
+  return best ? best.match : null;
+}
+
+function moveAccuracy(lossCp: number): number {
+  return Math.max(0, Math.min(100, 100 * Math.exp(-0.004 * Math.max(0, lossCp))));
+}
+
+interface SideReviewStats {
+  accuracy: number | null;
+  good: number;
+  inaccuracy: number;
+  mistake: number;
+  blunder: number;
+}
+
+function computeSideStats(moves: GradedMove[], color: Color): SideReviewStats {
+  let accSum = 0;
+  let accCount = 0;
+  let good = 0;
+  let inaccuracy = 0;
+  let mistake = 0;
+  let blunder = 0;
+
+  for (const m of moves) {
+    if (m.color !== color) continue;
+    if (typeof m.lossCp === 'number') {
+      accSum += moveAccuracy(m.lossCp);
+      accCount += 1;
+    }
+    if (m.grade === 'best' || m.grade === 'good') good += 1;
+    else if (m.grade === 'inaccuracy') inaccuracy += 1;
+    else if (m.grade === 'mistake') mistake += 1;
+    else if (m.grade === 'blunder') blunder += 1;
+  }
+
+  return {
+    accuracy: accCount > 0 ? Math.round((accSum / accCount) * 10) / 10 : null,
+    good,
+    inaccuracy,
+    mistake,
+    blunder,
+  };
+}
+
+interface SavedMainline {
+  moves: GradedMove[];
+  evalHistory: Record<number, number>;
+  branchPly: number;
+}
 
 interface ParsedPgn {
   startFen: string;
@@ -156,10 +250,7 @@ function EvalGraph({
           const x = Math.max(0, cx - stepW / 2);
           const w = Math.min(width - x, stepW);
           const cp = evalHistory[ply];
-          const label =
-            ply === 0
-              ? '開始局面'
-              : `${ply}手目`;
+          const label = ply === 0 ? '開始局面' : `${ply}手目`;
           const scoreText =
             typeof cp === 'number'
               ? ` (${cp >= 0 ? '+' : ''}${(cp / 100).toFixed(1)})`
@@ -190,6 +281,7 @@ function EvalGraph({
 export function AnalysisPage(): React.JSX.Element {
   const toast = useToast();
   const location = useLocation();
+  const navigate = useNavigate();
   const [searchParams] = useSearchParams();
 
   const statePgn = useMemo(() => {
@@ -214,9 +306,9 @@ export function AnalysisPage(): React.JSX.Element {
     }
   }, [initialFenParam, initialParsedPgn]);
 
-  const engineVariant = useSettings((s) => s.ai.engine);
+  const aiSettings = useSettings((s) => s.ai);
   const fullEngineReady = useSettings((s) => s.fullEngineReady);
-  const variant = engineVariant === 'full' && fullEngineReady ? 'full' : 'lite';
+  const variant = aiSettings.engine === 'full' && fullEngineReady ? 'full' : 'lite';
 
   const [orientation, setOrientation] = useState<Color>('w');
   const [fenInput, setFenInput] = useState(initialFen);
@@ -228,9 +320,31 @@ export function AnalysisPage(): React.JSX.Element {
   const [evalHistory, setEvalHistory] = useState<Record<number, number>>({});
   const [busy, setBusy] = useState(false);
 
+  // Variation branching: stores the original mainline when exploring an alternative move.
+  const [savedMainline, setSavedMainline] = useState<SavedMainline | null>(null);
+
+  // Full-game review state.
+  const [reviewProgress, setReviewProgress] = useState<{ done: number; total: number } | null>(
+    null,
+  );
+  const reviewAbortRef = useRef<AbortController | null>(null);
+  const reviewTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
   const engineRef = useRef<Engine | null>(null);
   const seqRef = useRef(0);
   const appliedStatePgnRef = useRef<string | undefined>(initialParsedPgn ? statePgn : undefined);
+
+  const abortReview = useCallback(() => {
+    if (reviewTimerRef.current !== null) {
+      clearInterval(reviewTimerRef.current);
+      reviewTimerRef.current = null;
+    }
+    if (reviewAbortRef.current) {
+      reviewAbortRef.current.abort();
+      reviewAbortRef.current = null;
+    }
+    setReviewProgress(null);
+  }, []);
 
   // Auto-load PGN passed via navigation state (e.g., from archive "検討で開く").
   useEffect(() => {
@@ -240,6 +354,7 @@ export function AnalysisPage(): React.JSX.Element {
       toast.error('PGNを読み込めませんでした。');
       return;
     }
+    abortReview();
     appliedStatePgnRef.current = statePgn;
     setPgnInput(statePgn);
     setStartFen(parsed.startFen);
@@ -248,7 +363,8 @@ export function AnalysisPage(): React.JSX.Element {
     setCursor(parsed.moves.length);
     setEvalHistory({});
     setEvalCp(null);
-  }, [statePgn, toast]);
+    setSavedMainline(null);
+  }, [statePgn, toast, abortReview]);
 
   // Quit and release the worker when unmounting or switching engine variants.
   useEffect(() => {
@@ -257,6 +373,13 @@ export function AnalysisPage(): React.JSX.Element {
       engineRef.current = null;
     };
   }, [variant]);
+
+  // Abort any in-flight review when unmounting.
+  useEffect(() => {
+    return () => {
+      abortReview();
+    };
+  }, [abortReview]);
 
   // Keyboard shortcuts for ply navigation and board flip.
   useEffect(() => {
@@ -329,13 +452,55 @@ export function AnalysisPage(): React.JSX.Element {
     return m ? ([m.from, m.to] as [string, string]) : undefined;
   }, [moves, cursor]);
 
+  const opening = useMemo(() => {
+    if (startFen !== START) return null;
+    const sans = moves.slice(0, clampedCursor).map((m) => m.san);
+    return detectOpeningSafe(sans);
+  }, [startFen, moves, clampedCursor]);
+
+  const selectedMove = clampedCursor > 0 ? moves[clampedCursor - 1] : null;
+  const prevPositionFen = clampedCursor > 0 ? positions[clampedCursor - 1] : null;
+
+  const selectedAdvice = useMemo(() => {
+    if (!selectedMove || !prevPositionFen) return null;
+    return explainMove(prevPositionFen, selectedMove.san);
+  }, [selectedMove, prevPositionFen]);
+
+  const bestMoveAdvice = useMemo(() => {
+    if (!selectedMove || !prevPositionFen || !selectedMove.bestSan) return null;
+    if (selectedMove.bestSan === selectedMove.san) return null;
+    return explainMove(prevPositionFen, selectedMove.bestSan);
+  }, [selectedMove, prevPositionFen]);
+
+  const hasReview = useMemo(() => moves.some((m) => m.grade !== undefined), [moves]);
+
+  const reviewStats = useMemo(() => {
+    if (!hasReview) return null;
+    return {
+      white: computeSideStats(moves, 'w'),
+      black: computeSideStats(moves, 'b'),
+      badMoves: moves.filter((m) => m.grade === 'mistake' || m.grade === 'blunder'),
+    };
+  }, [hasReview, moves]);
+
+  const isReviewing = reviewProgress !== null;
+
   useEffect(() => {
+    if (isReviewing) {
+      engineRef.current?.stop();
+      setBusy(false);
+      return;
+    }
     let cancelled = false;
     const targetPly = clampedCursor;
     (async () => {
       setBusy(true);
       try {
-        if (!engineRef.current || engineRef.current.isDisposed || engineRef.current.variantName !== variant) {
+        if (
+          !engineRef.current ||
+          engineRef.current.isDisposed ||
+          engineRef.current.variantName !== variant
+        ) {
           engineRef.current?.quit();
           const e = new Engine();
           engineRef.current = e;
@@ -384,16 +549,104 @@ export function AnalysisPage(): React.JSX.Element {
       cancelled = true;
       engineRef.current?.stop();
     };
-  }, [fen, turn, variant, toast, clampedCursor]);
+  }, [fen, turn, variant, toast, clampedCursor, isReviewing]);
 
-  /** Plays a move on the board, truncating any later moves. */
+  const runFullReview = async () => {
+    if (moves.length === 0) {
+      toast.error('解析する指し手がありません。');
+      return;
+    }
+    if (startFen !== START) {
+      toast.error('全手一括解析は標準初期局面からの棋譜に対応しています。');
+      return;
+    }
+    abortReview();
+    engineRef.current?.stop();
+
+    const controller = new AbortController();
+    reviewAbortRef.current = controller;
+    const total = moves.length;
+    setReviewProgress({ done: 0, total });
+
+    reviewTimerRef.current = setInterval(() => {
+      setReviewProgress((prev) => {
+        if (!prev) return null;
+        return prev.done < prev.total - 1 ? { ...prev, done: prev.done + 1 } : prev;
+      });
+    }, 350);
+
+    try {
+      const reviewAiCfg = { ...aiSettings, engine: (variant === 'full' ? 'full' : 'lite') as 'lite' | 'full' };
+      const result = await gradeGame(moves, reviewAiCfg, undefined, controller.signal);
+      if (controller.signal.aborted) return;
+
+      setReviewProgress({ done: total, total });
+      setMoves(result.moves);
+      setEvalHistory((prev) => {
+        const next = { ...prev };
+        for (const m of result.moves) {
+          if (typeof m.evalAfterCp === 'number') {
+            next[m.ply] = m.evalAfterCp;
+          }
+        }
+        return next;
+      });
+      toast.ok('全手一括解析が完了しました');
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        toast.error(`一括解析エラー: ${(err as Error).message}`);
+      }
+    } finally {
+      if (reviewTimerRef.current !== null) {
+        clearInterval(reviewTimerRef.current);
+        reviewTimerRef.current = null;
+      }
+      if (reviewAbortRef.current === controller) {
+        reviewAbortRef.current = null;
+        setReviewProgress(null);
+      }
+    }
+  };
+
+  const cancelReview = () => {
+    abortReview();
+    toast.show('全手一括解析を中止しました');
+  };
+
+  /** Plays a move on the board, preserving the original mainline when branching from a past ply. */
   const onMove = (from: string, to: string, promotion?: string) => {
     const c = new Chess(fen);
     const moveCandidates = c.moves({ verbose: true }).filter((x) => x.from === from && x.to === to);
     if (moveCandidates.length === 0) return;
-    const m = (promotion ? moveCandidates.find((x) => x.promotion === promotion) : undefined) ?? moveCandidates[0];
+    const m =
+      (promotion ? moveCandidates.find((x) => x.promotion === promotion) : undefined) ??
+      moveCandidates[0];
     const mv = c.move({ from, to, promotion: m.promotion });
     if (!mv) return;
+
+    // If replaying the exact next move already in the list, just step forward.
+    if (cursor < moves.length) {
+      const existing = moves[cursor];
+      if (
+        existing &&
+        existing.from === mv.from &&
+        existing.to === mv.to &&
+        (existing.promotion ?? undefined) === (mv.promotion ?? undefined)
+      ) {
+        setCursor(cursor + 1);
+        return;
+      }
+      // Save the original mainline the first time we branch off.
+      if (!savedMainline) {
+        setSavedMainline({
+          moves,
+          evalHistory,
+          branchPly: cursor,
+        });
+      }
+    }
+
+    abortReview();
     setMoves((prev) => [
       ...prev.slice(0, cursor),
       {
@@ -402,6 +655,7 @@ export function AnalysisPage(): React.JSX.Element {
         from: mv.from as never,
         to: mv.to as never,
         piece: mv.piece,
+        captured: mv.captured,
         color: mv.color,
         promotion: mv.promotion,
         fen: c.fen(),
@@ -420,6 +674,20 @@ export function AnalysisPage(): React.JSX.Element {
     setCursor((n) => n + 1);
   };
 
+  const returnToMainline = () => {
+    if (!savedMainline) return;
+    abortReview();
+    setMoves(savedMainline.moves);
+    setEvalHistory(savedMainline.evalHistory);
+    setCursor(savedMainline.branchPly);
+    setSavedMainline(null);
+    toast.ok('本譜に戻りました');
+  };
+
+  const playAiFromHere = () => {
+    navigate('/play/ai', { state: { startFen: fen } });
+  };
+
   const loadFen = () => {
     const c = new Chess();
     let ok = true;
@@ -432,11 +700,13 @@ export function AnalysisPage(): React.JSX.Element {
       toast.error('FENを読み込めませんでした。');
       return;
     }
+    abortReview();
     setStartFen(c.fen());
     setMoves([]);
     setCursor(0);
     setEvalHistory({});
     setEvalCp(null);
+    setSavedMainline(null);
   };
 
   const loadPgn = () => {
@@ -445,12 +715,14 @@ export function AnalysisPage(): React.JSX.Element {
       toast.error('PGNを読み込めませんでした。');
       return;
     }
+    abortReview();
     setStartFen(parsed.startFen);
     setFenInput(parsed.startFen);
     setMoves(parsed.moves);
     setCursor(parsed.moves.length);
     setEvalHistory({});
     setEvalCp(null);
+    setSavedMainline(null);
   };
 
   const buildCurrentPgn = useCallback(() => {
@@ -494,6 +766,7 @@ export function AnalysisPage(): React.JSX.Element {
   };
 
   const reset = () => {
+    abortReview();
     setMoves([]);
     setCursor(0);
     setStartFen(START);
@@ -501,6 +774,7 @@ export function AnalysisPage(): React.JSX.Element {
     setPgnInput('');
     setEvalHistory({});
     setEvalCp(null);
+    setSavedMainline(null);
   };
 
   return (
@@ -528,6 +802,15 @@ export function AnalysisPage(): React.JSX.Element {
       <div className="game-shell__side">
         <div className="card card--pad">
           <h3 className="card__title">評価</h3>
+          {opening ? (
+            <div style={{ marginBottom: 8 }}>
+              <span className="badge badge--brass">
+                定石: {opening.eco ? `${opening.eco} ` : ''}
+                {opening.name}
+                {opening.lineName ? `（${opening.lineName}）` : ''}
+              </span>
+            </div>
+          ) : null}
           <div className="eval-line">
             <span className="num">{evalCp === null ? '—' : (evalCp / 100).toFixed(1)}</span>
             {evalCp === null ? '計算中' : evalLabelJa(evalCp)}
@@ -542,10 +825,182 @@ export function AnalysisPage(): React.JSX.Element {
               onSelect={setCursor}
             />
           ) : null}
+          <div className="board-tools board-tools--wrap" style={{ marginTop: 10 }}>
+            {isReviewing ? (
+              <>
+                <span className="badge badge--brass num">
+                  解析中 {reviewProgress.done} / {reviewProgress.total}
+                </span>
+                <button className="btn btn--sm" onClick={cancelReview}>
+                  <Icon path={ICONS.close} size={15} />
+                  中止
+                </button>
+              </>
+            ) : (
+              <button
+                className="btn btn--sm btn--primary"
+                onClick={() => void runFullReview()}
+                disabled={moves.length === 0}
+              >
+                <Icon path={ICONS.bolt} size={15} />
+                全手一括解析
+              </button>
+            )}
+            <button className="btn btn--sm" onClick={playAiFromHere}>
+              <Icon path={ICONS.play} size={15} />
+              この局面からAI対戦
+            </button>
+          </div>
         </div>
+
+        {reviewStats ? (
+          <div className="card card--pad">
+            <h3 className="card__title">棋譜レビュー集計</h3>
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: '1fr 1fr',
+                gap: 8,
+                marginBottom: 10,
+              }}
+            >
+              <div
+                style={{
+                  padding: '8px 10px',
+                  borderRadius: 6,
+                  background: 'var(--paper-sunken)',
+                  border: '1px solid var(--rule)',
+                }}
+              >
+                <div className="dim" style={{ fontSize: '0.78rem' }}>
+                  白の平均精度
+                </div>
+                <div className="num" style={{ fontSize: '1.15rem', fontWeight: 700 }}>
+                  {reviewStats.white.accuracy === null ? '—' : `${reviewStats.white.accuracy}%`}
+                </div>
+                <div style={{ fontSize: '0.76rem', marginTop: 4 }}>
+                  好手 {reviewStats.white.good} / 疑問手 {reviewStats.white.inaccuracy} / 悪手{' '}
+                  {reviewStats.white.mistake} / 大悪手 {reviewStats.white.blunder}
+                </div>
+              </div>
+              <div
+                style={{
+                  padding: '8px 10px',
+                  borderRadius: 6,
+                  background: 'var(--paper-sunken)',
+                  border: '1px solid var(--rule)',
+                }}
+              >
+                <div className="dim" style={{ fontSize: '0.78rem' }}>
+                  黒の平均精度
+                </div>
+                <div className="num" style={{ fontSize: '1.15rem', fontWeight: 700 }}>
+                  {reviewStats.black.accuracy === null ? '—' : `${reviewStats.black.accuracy}%`}
+                </div>
+                <div style={{ fontSize: '0.76rem', marginTop: 4 }}>
+                  好手 {reviewStats.black.good} / 疑問手 {reviewStats.black.inaccuracy} / 悪手{' '}
+                  {reviewStats.black.mistake} / 大悪手 {reviewStats.black.blunder}
+                </div>
+              </div>
+            </div>
+
+            {reviewStats.badMoves.length > 0 ? (
+              <div>
+                <div className="dim" style={{ fontSize: '0.78rem', marginBottom: 6 }}>
+                  悪手・大悪手へジャンプ
+                </div>
+                <div className="board-tools board-tools--wrap">
+                  {reviewStats.badMoves.map((m) => (
+                    <button
+                      key={m.ply}
+                      type="button"
+                      className="btn btn--sm"
+                      onClick={() => setCursor(m.ply)}
+                    >
+                      <span className="num">
+                        {Math.ceil(m.ply / 2)}
+                        {m.color === 'w' ? '.' : '...'} {m.san}
+                      </span>
+                      <span
+                        className={`badge ${
+                          m.grade === 'blunder' ? 'badge--danger' : 'badge--brass'
+                        }`}
+                      >
+                        {GRADE_LABEL[m.grade!]}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <p className="ok-text" style={{ margin: 0, fontSize: '0.85rem' }}>
+                悪手・大悪手は見つかりませんでした。
+              </p>
+            )}
+          </div>
+        ) : null}
+
+        {selectedMove && selectedAdvice ? (
+          <div className="card card--pad coach-card">
+            <div className="coach-card__head">
+              <span className="badge badge--brass">AIコーチ解説</span>
+              <span className="coach-card__san num">
+                {Math.ceil(selectedMove.ply / 2)}
+                {selectedMove.color === 'w' ? '.' : '...'} {selectedMove.san}
+              </span>
+              {selectedMove.grade ? (
+                <span
+                  className={`badge ${
+                    selectedMove.grade === 'blunder'
+                      ? 'badge--danger'
+                      : selectedMove.grade === 'mistake' || selectedMove.grade === 'inaccuracy'
+                        ? 'badge--brass'
+                        : 'badge--moss'
+                  }`}
+                >
+                  {GRADE_LABEL[selectedMove.grade]}
+                </span>
+              ) : null}
+            </div>
+            <h4 style={{ margin: '6px 0 2px', fontSize: '0.95rem' }}>{selectedAdvice.title}</h4>
+            <p style={{ margin: 0, fontSize: '0.85rem' }}>{selectedAdvice.reason}</p>
+            {selectedMove.bestSan && selectedMove.bestSan !== selectedMove.san ? (
+              <div
+                style={{
+                  marginTop: 8,
+                  paddingTop: 8,
+                  borderTop: '1px solid var(--rule)',
+                  fontSize: '0.82rem',
+                }}
+              >
+                <div>
+                  <strong>推奨手: </strong>
+                  <span className="num">{selectedMove.bestSan}</span>
+                  {typeof selectedMove.lossCp === 'number' && selectedMove.lossCp > 0 ? (
+                    <span className="dim num">（評価損失 -{(selectedMove.lossCp / 100).toFixed(1)}）</span>
+                  ) : null}
+                </div>
+                {bestMoveAdvice ? (
+                  <p className="dim" style={{ margin: '4px 0 0' }}>
+                    {bestMoveAdvice.title}: {bestMoveAdvice.reason}
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
 
         <div className="card card--pad">
           <h3 className="card__title">指し手</h3>
+          {savedMainline ? (
+            <div className="board-tools board-tools--wrap" style={{ marginBottom: 8 }}>
+              <span className="badge badge--brass">変化手順を表示中</span>
+              <button className="btn btn--sm btn--primary" onClick={returnToMainline}>
+                <Icon path={ICONS.back} size={15} />
+                本譜に戻る
+              </button>
+            </div>
+          ) : null}
           <MoveList moves={moves} cursor={cursor} onSelect={setCursor} />
           <div className="board-tools board-tools--wrap" style={{ marginTop: 10 }}>
             <button className="btn btn--sm" onClick={() => void copyPgn()}>

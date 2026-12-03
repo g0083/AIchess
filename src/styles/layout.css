@@ -742,3 +742,12 @@
   font-size: var(--fs-base);
   margin: 0;
 }
+
+/* --- tabletop mode (pass-and-play) --------------------------------------- */
+.game-shell--tabletop {
+  height: 100%;
+  min-height: 0;
+}
+.game-shell--tabletop .game-shell__players > :first-child {
+  transform: rotate(180deg);
+}

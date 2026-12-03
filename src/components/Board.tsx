@@ -11,8 +11,8 @@ import { Chess, type Square } from 'chess.js';
 import { Chessground } from '@lichess-org/chessground';
 import type { Api as ChessgroundApi } from '@lichess-org/chessground/api';
 import type { Key as CgKey } from '@lichess-org/chessground/types';
-import { pieceCss, pieceImage, paletteFor, type PieceRole } from '../chess/pieces';
-import { useSettings } from '../store/settings';
+import { injectPieceCss, pieceDataUrl, type PieceRole } from '../chess/pieces';
+import { useSettings, type PieceSetId } from '../store/settings';
 import type { Color } from '../chess/rules';
 
 /**
@@ -39,10 +39,13 @@ export function toKey(s: string): CgKey {
 }
 
 /** Extracts the raw SVG data URI from `pieceImage()`'s CSS `url("...")` wrapper. */
-export function pieceDataUri(role: PieceRole, color: 'white' | 'black', theme: string): string {
-  const raw = pieceImage(role, color, paletteFor(theme));
-  const match = raw.match(/^url\("(.+)"\)$/);
-  return match ? match[1] : raw;
+export function pieceDataUri(
+  role: PieceRole,
+  color: 'white' | 'black',
+  theme: string,
+  pieceSet: PieceSetId = 'classic',
+): string {
+  return pieceDataUrl(color, role, theme, pieceSet);
 }
 
 export interface ShapeHint {
@@ -86,6 +89,7 @@ const PROMO_OPTIONS: { role: 'q' | 'n' | 'r' | 'b'; pieceRole: PieceRole; label:
 export interface PromotionDialogProps {
   color: Color;
   theme: string;
+  pieceSet?: PieceSetId;
   onSelect: (role: 'q' | 'n' | 'r' | 'b') => void;
   onCancel: () => void;
 }
@@ -93,6 +97,7 @@ export interface PromotionDialogProps {
 export function PromotionDialog({
   color,
   theme,
+  pieceSet = 'classic',
   onSelect,
   onCancel,
 }: PromotionDialogProps): React.JSX.Element {
@@ -124,7 +129,7 @@ export function PromotionDialog({
             >
               <img
                 className="promo-btn__icon"
-                src={pieceDataUri(item.pieceRole, pieceColor, theme)}
+                src={pieceDataUrl(pieceColor, item.pieceRole, theme, pieceSet)}
                 alt=""
                 aria-hidden="true"
                 width={36}
@@ -145,20 +150,6 @@ export function PromotionDialog({
       </div>
     </div>
   );
-}
-
-/**
- * Injects the generated piece artwork. Re-runs when the theme changes, because
- * the colours are baked into the SVG and cannot come from CSS variables.
- */
-function injectPieceCss(theme: string) {
-  let el = document.getElementById('cg-piece-set') as HTMLStyleElement | null;
-  if (!el) {
-    el = document.createElement('style');
-    el.id = 'cg-piece-set';
-    document.head.appendChild(el);
-  }
-  el.textContent = pieceCss(paletteFor(theme));
 }
 
 export function Board(props: BoardProps): React.JSX.Element {
@@ -193,17 +184,18 @@ export function Board(props: BoardProps): React.JSX.Element {
   const [size, setSize] = useState(360);
   const sizeRef = useRef(size);
   const theme = useSettings((s) => s.theme);
+  const pieceSet = useSettings((s) => s.pieceSet);
   const showCoordinates = useSettings((s) => s.showCoordinates);
   const showMoveHints = useSettings((s) => s.showMoveHints);
   const [pendingPromo, setPendingPromo] = useState<{ from: CgKey; to: CgKey; color: Color } | null>(null);
   const fenRef = useRef(fen);
   fenRef.current = fen;
 
-  // Re-emit the artwork when the theme changes; the colours are baked into
-  // the SVG data URIs.
+  // Re-emit the artwork when the theme or pieceSet changes; the colours are
+  // baked into the SVG data URIs.
   useEffect(() => {
-    injectPieceCss(theme);
-  }, [theme]);
+    injectPieceCss(theme, pieceSet);
+  }, [theme, pieceSet]);
 
   // Chessground callbacks are captured once; routing them through refs keeps
   // the latest props visible without reconfiguring the board every render.
@@ -256,7 +248,7 @@ export function Board(props: BoardProps): React.JSX.Element {
 
   // --- create the board once ---------------------------------------------
   useLayoutEffect(() => {
-    injectPieceCss(theme);
+    injectPieceCss(theme, pieceSet);
     const el = cgRef.current;
     if (!el) return;
     const api = Chessground(el, {
@@ -429,6 +421,7 @@ export function Board(props: BoardProps): React.JSX.Element {
           <PromotionDialog
             color={pendingPromo.color}
             theme={theme}
+            pieceSet={pieceSet}
             onSelect={(role) => {
               const promo = pendingPromo;
               setPendingPromo(null);
