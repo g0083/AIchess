@@ -66,7 +66,9 @@ function validateFen(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   try {
-    return new Chess(trimmed).fen();
+    const c = new Chess(trimmed);
+    if (c.isGameOver()) return null;
+    return c.fen();
   } catch {
     return null;
   }
@@ -101,7 +103,7 @@ export function AiSetupPage(): React.JSX.Element {
   }, [incomingStartFen]);
 
   const spec = getLevel(ai.level);
-  const needsFull = spec.needsFullEngine && !fullEngineReady;
+  const needsFull = (spec.needsFullEngine || ai.engine === 'full') && !fullEngineReady;
 
   const selectedHandicap = useMemo(
     () => HANDICAP_PRESETS.find((p) => p.id === handicapId) ?? HANDICAP_PRESETS[0],
@@ -135,7 +137,7 @@ export function AiSetupPage(): React.JSX.Element {
 
     const validated = validateFen(customFen);
     if (!validated) {
-      toast.error('カスタムFENの形式が正しくありません。');
+      toast.error('カスタムFENの形式が不正か、すでに終局した局面です。');
       return;
     }
     nav('/play/ai/game', { state: { startFen: validated } });
@@ -245,7 +247,7 @@ export function AiSetupPage(): React.JSX.Element {
             hint={
               customFenValid
                 ? '指定した局面からAI対戦を開始します。'
-                : '有効なFEN文字列を入力してください。'
+                : '有効な対局中のFEN文字列を入力してください（終局済み局面は指定できません）。'
             }
           >
             <input
@@ -345,12 +347,13 @@ function CustomBox(): React.JSX.Element {
   const ai = useSettings((s) => s.ai);
   const setAi = useSettings((s) => s.setAi);
   const type = ai.custom.budgetType;
-  const bounds =
-    type === 'depth'
+  const boundsFor = (t: 'depth' | 'time' | 'nodes') =>
+    t === 'depth'
       ? { min: 1, max: 40, step: 1 }
-      : type === 'time'
+      : t === 'time'
         ? { min: 100, max: 10_000, step: 100 }
         : { min: 10_000, max: 5_000_000, step: 10_000 };
+  const bounds = boundsFor(type);
 
   return (
     <div className="custom-box">
@@ -358,11 +361,17 @@ function CustomBox(): React.JSX.Element {
         <select
           className="select"
           value={type}
-          onChange={(e) =>
+          onChange={(e) => {
+            const nextType = e.target.value as 'depth' | 'time' | 'nodes';
+            const nextBounds = boundsFor(nextType);
+            const clampedValue = Math.min(
+              nextBounds.max,
+              Math.max(nextBounds.min, ai.custom.budgetValue),
+            );
             setAi({
-              custom: { ...ai.custom, budgetType: e.target.value as 'depth' | 'time' | 'nodes' },
-            })
-          }
+              custom: { ...ai.custom, budgetType: nextType, budgetValue: clampedValue },
+            });
+          }}
         >
           <option value="depth">深さ（手数）</option>
           <option value="time">時間（ミリ秒）</option>

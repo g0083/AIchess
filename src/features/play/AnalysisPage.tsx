@@ -299,8 +299,8 @@ export function AnalysisPage(): React.JSX.Element {
     if (initialParsedPgn) return initialParsedPgn.startFen;
     if (!initialFenParam) return START;
     try {
-      new Chess(initialFenParam);
-      return initialFenParam;
+      const c = new Chess(initialFenParam);
+      return c.fen();
     } catch {
       return START;
     }
@@ -328,17 +328,16 @@ export function AnalysisPage(): React.JSX.Element {
     null,
   );
   const reviewAbortRef = useRef<AbortController | null>(null);
-  const reviewTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const engineRef = useRef<Engine | null>(null);
+  const engineInitRef = useRef<{ variant: 'lite' | 'full'; promise: Promise<Engine> } | null>(null);
+  const variantRef = useRef(variant);
+  variantRef.current = variant;
+  const unmountedRef = useRef(false);
   const seqRef = useRef(0);
   const appliedStatePgnRef = useRef<string | undefined>(initialParsedPgn ? statePgn : undefined);
 
   const abortReview = useCallback(() => {
-    if (reviewTimerRef.current !== null) {
-      clearInterval(reviewTimerRef.current);
-      reviewTimerRef.current = null;
-    }
     if (reviewAbortRef.current) {
       reviewAbortRef.current.abort();
       reviewAbortRef.current = null;
@@ -366,12 +365,61 @@ export function AnalysisPage(): React.JSX.Element {
     setSavedMainline(null);
   }, [statePgn, toast, abortReview]);
 
-  // Quit and release the worker when unmounting or switching engine variants.
+  // Track unmount state for in-flight engine initialization.
   useEffect(() => {
+    unmountedRef.current = false;
     return () => {
+      unmountedRef.current = true;
+      engineInitRef.current = null;
       engineRef.current?.quit();
       engineRef.current = null;
     };
+  }, []);
+
+  // Quit and release the worker when switching engine variants.
+  useEffect(() => {
+    return () => {
+      engineInitRef.current = null;
+      engineRef.current?.quit();
+      engineRef.current = null;
+    };
+  }, [variant]);
+
+  const ensureEngine = useCallback(async (): Promise<Engine> => {
+    const desired = variant;
+    if (
+      engineRef.current &&
+      !engineRef.current.isDisposed &&
+      engineRef.current.status.ready &&
+      engineRef.current.variantName === desired
+    ) {
+      return engineRef.current;
+    }
+    if (engineInitRef.current && engineInitRef.current.variant === desired) {
+      return engineInitRef.current.promise;
+    }
+    if (engineRef.current && engineRef.current.variantName !== desired) {
+      engineRef.current.quit();
+      engineRef.current = null;
+    }
+    const e = new Engine();
+    const promise = e
+      .init(desired)
+      .then(() => {
+        if (unmountedRef.current || variantRef.current !== desired) {
+          e.quit();
+          throw new Error('エンジンが終了しました');
+        }
+        engineRef.current = e;
+        return e;
+      })
+      .finally(() => {
+        if (engineInitRef.current?.promise === promise) {
+          engineInitRef.current = null;
+        }
+      });
+    engineInitRef.current = { variant: desired, promise };
+    return promise;
   }, [variant]);
 
   // Abort any in-flight review when unmounting.
@@ -496,23 +544,8 @@ export function AnalysisPage(): React.JSX.Element {
     (async () => {
       setBusy(true);
       try {
-        if (
-          !engineRef.current ||
-          engineRef.current.isDisposed ||
-          engineRef.current.variantName !== variant
-        ) {
-          engineRef.current?.quit();
-          const e = new Engine();
-          engineRef.current = e;
-          await e.init(variant);
-          if (cancelled) {
-            e.quit();
-            if (engineRef.current === e) engineRef.current = null;
-            return;
-          }
-        }
-        const e = engineRef.current;
-        if (!e || cancelled) return;
+        const e = await ensureEngine();
+        if (cancelled || e.isDisposed) return;
         const seq = ++seqRef.current;
         const { infos } = await e.go({
           fen,
@@ -522,7 +555,7 @@ export function AnalysisPage(): React.JSX.Element {
           sideToMove: turn,
           onInfo: (i) => {
             // Discard results from a search that has already been superseded.
-            if (seq === seqRef.current && i.multipv === 1) {
+            if (!cancelled && seq === seqRef.current && i.multipv === 1) {
               setEvalCp(i.evalCp);
               setEvalHistory((prev) =>
                 prev[targetPly] === i.evalCp ? prev : { ...prev, [targetPly]: i.evalCp },
@@ -549,15 +582,11 @@ export function AnalysisPage(): React.JSX.Element {
       cancelled = true;
       engineRef.current?.stop();
     };
-  }, [fen, turn, variant, toast, clampedCursor, isReviewing]);
+  }, [fen, turn, ensureEngine, toast, clampedCursor, isReviewing]);
 
   const runFullReview = async () => {
     if (moves.length === 0) {
       toast.error('解析する指し手がありません。');
-      return;
-    }
-    if (startFen !== START) {
-      toast.error('全手一括解析は標準初期局面からの棋譜に対応しています。');
       return;
     }
     abortReview();
@@ -568,17 +597,24 @@ export function AnalysisPage(): React.JSX.Element {
     const total = moves.length;
     setReviewProgress({ done: 0, total });
 
-    reviewTimerRef.current = setInterval(() => {
-      setReviewProgress((prev) => {
-        if (!prev) return null;
-        return prev.done < prev.total - 1 ? { ...prev, done: prev.done + 1 } : prev;
-      });
-    }, 350);
-
     try {
       const reviewAiCfg = { ...aiSettings, engine: (variant === 'full' ? 'full' : 'lite') as 'lite' | 'full' };
-      const result = await gradeGame(moves, reviewAiCfg, undefined, controller.signal);
+      const result = await gradeGame(
+        moves,
+        reviewAiCfg,
+        (done, totalCount) => {
+          if (!controller.signal.aborted) {
+            setReviewProgress({ done, total: totalCount });
+          }
+        },
+        controller.signal,
+        startFen,
+      );
       if (controller.signal.aborted) return;
+      if (result.failed) {
+        toast.error('エンジンの初期化に失敗したため、一括解析を実行できませんでした。');
+        return;
+      }
 
       setReviewProgress({ done: total, total });
       setMoves(result.moves);
@@ -597,10 +633,6 @@ export function AnalysisPage(): React.JSX.Element {
         toast.error(`一括解析エラー: ${(err as Error).message}`);
       }
     } finally {
-      if (reviewTimerRef.current !== null) {
-        clearInterval(reviewTimerRef.current);
-        reviewTimerRef.current = null;
-      }
       if (reviewAbortRef.current === controller) {
         reviewAbortRef.current = null;
         setReviewProgress(null);
@@ -677,9 +709,11 @@ export function AnalysisPage(): React.JSX.Element {
   const returnToMainline = () => {
     if (!savedMainline) return;
     abortReview();
+    const targetCursor = savedMainline.branchPly;
     setMoves(savedMainline.moves);
     setEvalHistory(savedMainline.evalHistory);
-    setCursor(savedMainline.branchPly);
+    setEvalCp(savedMainline.evalHistory[targetCursor] ?? null);
+    setCursor(targetCursor);
     setSavedMainline(null);
     toast.ok('本譜に戻りました');
   };

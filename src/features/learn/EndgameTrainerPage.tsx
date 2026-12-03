@@ -1,7 +1,7 @@
 /**
  * Endgame trainer: 6 essential endgame drills played live against Stockfish.
  */
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import type { Key as CgKey } from '@lichess-org/chessground/types';
 import { Board, type ShapeHint } from '../../components/Board';
@@ -202,16 +202,23 @@ function EndgameDrillSession({
   const [tipIndex, setTipIndex] = useState(-1);
   const [hintMove, setHintMove] = useState<{ from: CgKey; to: CgKey; san: string } | null>(null);
   const [hintLoading, setHintLoading] = useState(false);
+  const [survivalChecking, setSurvivalChecking] = useState(false);
+
+  const statusRef = useRef<DrillStatus>('playing');
+  statusRef.current = status;
+  const lastEvalCpRef = useRef<number | null>(null);
 
   const handleGameEnd = useCallback(
     (res: ResultInfo) => {
-      if (!res.over) return;
+      if (!res.over || statusRef.current !== 'playing') return;
       if (drill.goal === 'win') {
         if (res.winner === drill.side) {
+          statusRef.current = 'cleared';
           setStatus('cleared');
           setStatusMessage(`クリアしました（${res.reason ?? '勝利'}）。`);
           onCleared();
         } else {
+          statusRef.current = 'failed';
           setStatus('failed');
           setStatusMessage(
             res.winner
@@ -221,10 +228,12 @@ function EndgameDrillSession({
         }
       } else {
         if (!res.winner || res.winner === drill.side) {
+          statusRef.current = 'cleared';
           setStatus('cleared');
           setStatusMessage(`防御に成功しました（${res.reason ?? '引き分け'}）。`);
           onCleared();
         } else {
+          statusRef.current = 'failed';
           setStatus('failed');
           setStatusMessage(`崩されてしまいました（${res.reason ?? '敗北'}）。もう一度挑戦しましょう。`);
         }
@@ -238,29 +247,88 @@ function EndgameDrillSession({
     initialFen: drill.fen,
     humanColor: drill.side,
     ai: ENDGAME_AI,
+    locked: status !== 'playing' || survivalChecking,
     onGameEnd: handleGameEnd,
   };
 
   const session = useSession(sessionOptions);
+  const fenRef = useRef(session.fen);
+  fenRef.current = session.fen;
+
+  useEffect(() => {
+    if (session.evalCp !== null) {
+      lastEvalCpRef.current = session.evalCp;
+    }
+  }, [session.evalCp]);
+
+  // Stop the engine and mark the session ended immediately once the drill ends.
+  useEffect(() => {
+    if (status !== 'playing' && !session.result.over) {
+      session.offerDraw();
+    }
+  }, [status, session.result.over, session.offerDraw]);
 
   const playerMoves = useMemo(
     () => session.moves.filter((m) => m.color === drill.side).length,
     [session.moves, drill.side],
   );
 
-  // For draw-defense drills (e.g. Philidor), holding equal for target moves clears the drill.
+  // For draw-defense drills (e.g. Philidor), evaluate the position asynchronously
+  // after reaching the target move count instead of trusting the cleared evalCp.
   useEffect(() => {
     if (status !== 'playing') return;
     if (drill.goal !== 'draw' || !drill.surviveMoves) return;
     if (playerMoves < drill.surviveMoves) return;
-    if (session.evalCp !== null) {
-      const advantageForOpponent = drill.side === 'b' ? session.evalCp : -session.evalCp;
-      if (advantageForOpponent > 200) return;
-    }
-    setStatus('cleared');
-    setStatusMessage(`${drill.surviveMoves}手を互角に守り切りました。フィリドール防御クリアです。`);
-    onCleared();
-  }, [drill.goal, drill.side, drill.surviveMoves, onCleared, playerMoves, session.evalCp, status]);
+    if (session.result.over) return;
+
+    let cancelled = false;
+    setSurvivalChecking(true);
+    const targetFen = session.fen;
+
+    const finalize = (evalCp: number | null) => {
+      if (cancelled || statusRef.current !== 'playing' || fenRef.current !== targetFen) return;
+      setSurvivalChecking(false);
+      if (evalCp !== null) {
+        const advantageForOpponent = drill.side === 'b' ? evalCp : -evalCp;
+        if (advantageForOpponent <= 200) {
+          statusRef.current = 'cleared';
+          setStatus('cleared');
+          setStatusMessage(`${drill.surviveMoves}手を互角に守り切りました。フィリドール防御クリアです。`);
+          onCleared();
+          return;
+        }
+      }
+      statusRef.current = 'failed';
+      setStatus('failed');
+      setStatusMessage(
+        `${drill.surviveMoves}手に到達しましたが、相手が大きく有利な局面です。やり直して再挑戦しましょう。`,
+      );
+    };
+
+    void (async () => {
+      try {
+        const cands = await session.analyse(10);
+        const evalCp = cands[0]?.evalCp ?? lastEvalCpRef.current;
+        finalize(evalCp);
+      } catch {
+        finalize(lastEvalCpRef.current);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    drill.goal,
+    drill.side,
+    drill.surviveMoves,
+    onCleared,
+    playerMoves,
+    session.analyse,
+    session.fen,
+    session.result.over,
+    status,
+  ]);
 
   const shapes = useMemo<ShapeHint[]>(() => {
     if (!hintMove || session.viewing) return [];
@@ -268,14 +336,20 @@ function EndgameDrillSession({
   }, [hintMove, session.viewing]);
 
   const handleMove = (from: CgKey, to: CgKey, promo?: string) => {
-    if (status !== 'playing' || session.viewing || session.turn !== drill.side) return;
+    if (status !== 'playing' || survivalChecking || session.viewing || session.turn !== drill.side) return;
     setHintMove(null);
-    session.play(from, to, promo);
+    const played = session.play(from, to, promo);
+    if (played && drill.goal === 'draw' && drill.surviveMoves && playerMoves + 1 >= drill.surviveMoves) {
+      setSurvivalChecking(true);
+    }
   };
 
   const handleRestart = () => {
+    statusRef.current = 'playing';
+    lastEvalCpRef.current = null;
     setStatus('playing');
     setStatusMessage('');
+    setSurvivalChecking(false);
     setTipIndex(-1);
     setHintMove(null);
     session.reset(drill.fen);
@@ -283,12 +357,22 @@ function EndgameDrillSession({
 
   const handleHint = async () => {
     setTipIndex((prev) => (prev + 1) % drill.tips.length);
-    if (status !== 'playing' || session.viewing || session.turn !== drill.side || session.engineThinking) {
+    if (
+      status !== 'playing' ||
+      survivalChecking ||
+      session.viewing ||
+      session.turn !== drill.side ||
+      session.engineThinking
+    ) {
       return;
     }
+    const startFen = session.fen;
     setHintLoading(true);
     try {
       const cands = await session.analyse(12);
+      if (fenRef.current !== startFen || statusRef.current !== 'playing') {
+        return;
+      }
       const best = cands[0];
       if (best && best.uci.length >= 4) {
         setHintMove({
@@ -373,9 +457,11 @@ function EndgameDrillSession({
       <div className="board-tools board-tools--wrap" style={{ marginBottom: 'var(--sp-2)' }}>
         <span className="dim" style={{ fontSize: '0.85rem' }}>
           {status === 'playing'
-            ? session.engineThinking
-              ? 'AIが思考中です...'
-              : `${turnLabel}${session.turn === drill.side ? '（あなたの番）' : '（AIの番）'}`
+            ? survivalChecking
+              ? '局面を判定中です...'
+              : session.engineThinking
+                ? 'AIが思考中です...'
+                : `${turnLabel}${session.turn === drill.side ? '（あなたの番）' : '（AIの番）'}`
             : '対局終了'}
         </span>
       </div>
@@ -384,16 +470,18 @@ function EndgameDrillSession({
         <Board
           fen={session.displayFen}
           turn={
-            status !== 'playing' || session.viewing || session.turn !== drill.side
+            status !== 'playing' || survivalChecking || session.viewing || session.turn !== drill.side
               ? null
               : session.turn
           }
           orientation={orientation}
-          dests={status === 'playing' && !session.viewing ? session.dests : {}}
+          dests={status === 'playing' && !survivalChecking && !session.viewing ? session.dests : {}}
           lastMove={session.lastMove ?? undefined}
           shapes={shapes}
           check={session.viewing ? null : session.inCheck}
-          viewOnly={status !== 'playing' || session.viewing || session.turn !== drill.side}
+          viewOnly={
+            status !== 'playing' || survivalChecking || session.viewing || session.turn !== drill.side
+          }
           onMove={handleMove}
           ariaLabel={`${drill.title}の盤面`}
         />
@@ -403,7 +491,7 @@ function EndgameDrillSession({
         <button
           type="button"
           className="btn btn--sm"
-          disabled={hintLoading}
+          disabled={hintLoading || survivalChecking}
           onClick={() => void handleHint()}
         >
           <Icon path={ICONS.info} size={15} />
@@ -412,9 +500,12 @@ function EndgameDrillSession({
         <button
           type="button"
           className="btn btn--sm"
-          disabled={session.ply === 0 || session.engineThinking}
+          disabled={session.ply === 0 || session.engineThinking || survivalChecking}
           onClick={() => {
+            statusRef.current = 'playing';
+            lastEvalCpRef.current = null;
             setHintMove(null);
+            setSurvivalChecking(false);
             setStatus('playing');
             setStatusMessage('');
             session.takeback();

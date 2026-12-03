@@ -85,6 +85,7 @@ export function P2PGamePage({ role }: { role: 'host' | 'guest' }): React.JSX.Ele
         const iWon =
           (result === '1-0' && myColorRef.current === 'w') ||
           (result === '0-1' && myColorRef.current === 'b');
+        const won = result === '1/2-1/2' ? undefined : iWon;
         if (iWon) {
           (
             useProgress.getState() as { unlockAchievement?: (id: string) => void }
@@ -99,6 +100,7 @@ export function P2PGamePage({ role }: { role: 'host' | 'guest' }): React.JSX.Ele
           white,
           black,
           result,
+          won,
           pgn: buildPgn({
             event: 'P2P対戦',
             white,
@@ -165,11 +167,17 @@ export function P2PGamePage({ role }: { role: 'host' | 'guest' }): React.JSX.Ele
     );
   }
 
+  const handleLeave = () => {
+    p2p.close(true);
+    nav('/play/online');
+  };
+
   const handleResignClick = () => {
     if (confirmResign) setResignOpen(true);
     else p2p.resign();
   };
 
+  const hasPlayedOwnMove = p2p.moves.some((m) => m.color === p2p.myColor);
   const dotVariant = p2p.status === 'reconnecting' ? 'connecting' : p2p.status;
 
   const blackCard = (
@@ -215,13 +223,14 @@ export function P2PGamePage({ role }: { role: 'host' | 'guest' }): React.JSX.Ele
           <div className="board-col">
             <Board
               fen={p2p.displayFen}
-              turn={p2p.myTurn ? p2p.myColor : null}
+              turn={p2p.turn}
+              myColor={p2p.isSpectator ? null : p2p.myColor}
               orientation={orientation}
               dests={p2p.dests}
               lastMove={p2p.lastMove ?? undefined}
               check={p2p.inCheck}
-              allowPremove={!p2p.isSpectator && !p2p.finished}
-              viewOnly={p2p.isSpectator || !p2p.myTurn}
+              allowPremove={!p2p.isSpectator && !p2p.finished && p2p.ready}
+              viewOnly={p2p.isSpectator || p2p.finished || !p2p.ready}
               onMove={(f, t, promo) => p2p.play(f, t, promo)}
             />
           </div>
@@ -296,13 +305,17 @@ export function P2PGamePage({ role }: { role: 'host' | 'guest' }): React.JSX.Ele
                     disabled={
                       p2p.finished ||
                       !p2p.ready ||
-                      p2p.moves.length === 0 ||
+                      !hasPlayedOwnMove ||
                       p2p.takebackState !== 'none'
                     }
                   >
                     {p2p.takebackState === 'sent' ? '待った申請中' : '待った申請'}
                   </button>
-                  <button className="btn btn--sm" onClick={handleResignClick} disabled={p2p.finished}>
+                  <button
+                    className="btn btn--sm"
+                    onClick={handleResignClick}
+                    disabled={p2p.finished || !p2p.ready}
+                  >
                     投了
                   </button>
                   <button
@@ -323,7 +336,7 @@ export function P2PGamePage({ role }: { role: 'host' | 'guest' }): React.JSX.Ele
                   ) : null}
                 </>
               ) : null}
-              <button className="btn btn--sm" onClick={() => nav('/play/online')}>
+              <button className="btn btn--sm" onClick={handleLeave}>
                 やめる
               </button>
             </div>
@@ -546,7 +559,7 @@ export function P2PGamePage({ role }: { role: 'host' | 'guest' }): React.JSX.Ele
             <button className="btn" onClick={() => setFinishDismissed(true)}>
               盤面を見る
             </button>
-            <button className="btn" onClick={() => nav('/play/online')}>
+            <button className="btn" onClick={handleLeave}>
               やめる
             </button>
             {!p2p.isSpectator ? (

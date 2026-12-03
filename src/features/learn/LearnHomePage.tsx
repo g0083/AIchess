@@ -202,6 +202,7 @@ function NotFound(): React.JSX.Element {
 
 function PuzzlesRoute({ daily = false }: { daily?: boolean }): React.JSX.Element {
   const cards = useProgress((s) => s.cards);
+  const loaded = useProgress((s) => s.loaded);
   const rating = useProgress((s) => s.puzzleRating);
   const due = useMemo(() => dueCards(cards).length, [cards]);
 
@@ -214,10 +215,9 @@ function PuzzlesRoute({ daily = false }: { daily?: boolean }): React.JSX.Element
       return seededShuffle(PUZZLES, seed).slice(0, 10);
     }
     const now = Date.now();
-    const currentCards = useProgress.getState().cards;
     return [...PUZZLES].sort((a, b) => {
-      const ca = currentCards[a.id];
-      const cb = currentCards[b.id];
+      const ca = cards[a.id];
+      const cb = cards[b.id];
       const aDue = ca ? ca.due <= now : false;
       const bDue = cb ? cb.due <= now : false;
       if (aDue && bDue) return ca.due - cb.due;
@@ -228,7 +228,7 @@ function PuzzlesRoute({ daily = false }: { daily?: boolean }): React.JSX.Element
       if (!ca && !cb) return a.rating - b.rating;
       return ca.due - cb.due;
     });
-  }, [daily]);
+  }, [daily, cards, loaded]);
 
   return (
     <div className="page page--narrow">
@@ -246,7 +246,7 @@ function PuzzlesRoute({ daily = false }: { daily?: boolean }): React.JSX.Element
           </Link>
         </div>
       ) : (
-        <PuzzBoard key={daily ? 'daily' : 'all'} puzzles={list} daily={daily} />
+        <PuzzBoard key={`${daily ? 'daily' : 'all'}-${loaded ? 'ready' : 'init'}`} puzzles={list} daily={daily} />
       )}
     </div>
   );

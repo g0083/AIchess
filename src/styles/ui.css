@@ -258,6 +258,10 @@
 .switch input:checked + .switch__track::after {
   transform: translateX(22px);
 }
+.switch input:focus-visible + .switch__track {
+  outline: 2px solid var(--brass-deep);
+  outline-offset: 2px;
+}
 .switch input {
   position: absolute;
   opacity: 0;
@@ -474,6 +478,11 @@
   gap: var(--sp-2);
   width: min(520px, calc(100vw - 32px));
   pointer-events: none;
+}
+@media (max-width: 767.98px) {
+  .toasts {
+    bottom: calc(var(--bottombar-h) + var(--sp-3) + var(--safe-b));
+  }
 }
 .toast {
   pointer-events: auto;

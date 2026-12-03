@@ -29,19 +29,38 @@ export interface ReviewResult {
   moves: GradedMove[];
   /** True while the engine is still working. */
   pending: boolean;
+  /** True when the engine failed to initialize or review could not run. */
+  failed?: boolean;
 }
+
+export type ReviewProgressCallback = (done: number, total: number) => void;
 
 /**
  * Grades every move of a finished game.
- * Only the human's moves are graded; the engine is not judged against itself.
+ * Supports passing either `onProgress` or `humanColor` as the 3rd argument for compatibility.
  */
 export async function gradeGame(
   moves: GradedMove[],
   ai: AiConfig,
-  humanColor?: 'w' | 'b',
+  humanColorOrOnProgress?: 'w' | 'b' | ReviewProgressCallback,
   signal?: AbortSignal,
+  initialFen?: string,
+  onProgressArg?: ReviewProgressCallback,
 ): Promise<ReviewResult> {
   if (moves.length === 0 || signal?.aborted) return { moves, pending: false };
+
+  const humanColor: 'w' | 'b' | undefined =
+    typeof humanColorOrOnProgress === 'string' ? humanColorOrOnProgress : undefined;
+  const onProgress: ReviewProgressCallback | undefined =
+    typeof humanColorOrOnProgress === 'function' ? humanColorOrOnProgress : onProgressArg;
+
+  const trimmedFen = initialFen?.trim();
+  let chess: Chess;
+  try {
+    chess = trimmedFen ? new Chess(trimmedFen) : new Chess();
+  } catch {
+    return { moves, pending: false, failed: true };
+  }
 
   const engine = new Engine();
   const onAbort = () => engine.quit();
@@ -51,21 +70,28 @@ export async function gradeGame(
     try {
       await engine.init(ai.engine);
     } catch {
-      // Review is a nicety: if the engine will not start, skip it silently.
-      return { moves, pending: false };
+      return { moves, pending: false, failed: true };
     }
     if (signal?.aborted) return { moves, pending: false };
 
     const out: GradedMove[] = [];
-    const chess = new Chess();
+    const total = moves.length;
+    let done = 0;
+    onProgress?.(0, total);
 
     for (const m of moves) {
       if (signal?.aborted) return { moves, pending: false };
 
       const isHuman = humanColor ? m.color === humanColor : true;
       if (!isHuman) {
-        chess.move(m.san);
+        try {
+          chess.move(m.san);
+        } catch {
+          return { moves, pending: false, failed: true };
+        }
         out.push({ ...m });
+        done += 1;
+        onProgress?.(done, total);
         continue;
       }
 
@@ -100,7 +126,11 @@ export async function gradeGame(
         /* engine hiccup: leave the move ungraded */
       }
 
-      chess.move(m.san);
+      try {
+        chess.move(m.san);
+      } catch {
+        return { moves, pending: false, failed: true };
+      }
 
       if (bestEvalCp !== undefined && !signal?.aborted) {
         const playedUci = m.from + m.to + (m.promotion ?? '');
@@ -151,6 +181,8 @@ export async function gradeGame(
             }
           : { ...m },
       );
+      done += 1;
+      onProgress?.(done, total);
     }
 
     return { moves: out, pending: false };

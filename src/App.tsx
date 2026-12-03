@@ -83,9 +83,16 @@ function Shell({ configReady }: { configReady: boolean }): React.JSX.Element {
   useEffect(() => {
     if (roomChecked.current) return;
     roomChecked.current = true;
-    const room = new URLSearchParams(window.location.search).get('room');
-    if (room && !location.pathname.startsWith('/play/online')) {
-      nav(`/play/online?room=${encodeURIComponent(room)}`, { replace: true });
+    const params = new URLSearchParams(window.location.search);
+    const room = params.get('room');
+    if (room) {
+      params.delete('room');
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+      window.history.replaceState(null, '', nextUrl);
+      if (!location.pathname.startsWith('/play/online')) {
+        nav(`/play/online?room=${encodeURIComponent(room)}`, { replace: true });
+      }
     }
   }, [location.pathname, nav]);
 

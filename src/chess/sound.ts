@@ -50,16 +50,8 @@ function tone(
   osc.stop(now + opts.duration + 0.01);
 }
 
-export function playSound(kind: SoundKind): void {
-  if (!useSettings.getState().sound) return;
-  const ctx = getContext();
-  if (!ctx) return;
-
+function scheduleSound(ctx: AudioContext, kind: SoundKind): void {
   try {
-    if (ctx.state === 'suspended') {
-      void ctx.resume().catch(() => {});
-    }
-
     switch (kind) {
       case 'move':
         tone(ctx, { type: 'triangle', freqStart: 260, freqEnd: 130, duration: 0.06, gain: 0.14 });
@@ -89,6 +81,28 @@ export function playSound(kind: SoundKind): void {
         tone(ctx, { type: 'sine', freqStart: 783.99, startOffset: 0.2, duration: 0.26, gain: 0.14 });
         break;
     }
+  } catch {
+    /* ignore audio errors */
+  }
+}
+
+export function playSound(kind: SoundKind): void {
+  if (!useSettings.getState().sound) return;
+  const ctx = getContext();
+  if (!ctx) return;
+
+  try {
+    if (ctx.state === 'suspended') {
+      void ctx
+        .resume()
+        .then(() => {
+          if (!useSettings.getState().sound) return;
+          scheduleSound(ctx, kind);
+        })
+        .catch(() => {});
+      return;
+    }
+    scheduleSound(ctx, kind);
   } catch {
     /* ignore audio errors */
   }

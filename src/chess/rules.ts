@@ -176,7 +176,24 @@ export interface MaterialSummary {
   balance: number;
 }
 
-export function materialSummary(history: MoveRecord[]): MaterialSummary {
+/** Computes total material points on the board from a FEN string (handles promotions and custom FENs). */
+export function materialBalanceFromFen(fen: string): { w: number; b: number; balance: number } {
+  const placement = fen.trim().split(/\s+/)[0] ?? '';
+  let w = 0;
+  let b = 0;
+  for (let i = 0; i < placement.length; i++) {
+    const ch = placement[i];
+    if (ch === '/' || (ch >= '1' && ch <= '8')) continue;
+    const lower = ch.toLowerCase() as PieceSymbol;
+    const val = VALUES[lower];
+    if (val === undefined) continue;
+    if (ch === lower) b += val;
+    else w += val;
+  }
+  return { w, b, balance: w - b };
+}
+
+export function materialSummary(history: MoveRecord[], fen?: string): MaterialSummary {
   const white: Record<string, number> = {};
   const black: Record<string, number> = {};
   for (const m of history) {
@@ -190,7 +207,8 @@ export function materialSummary(history: MoveRecord[]): MaterialSummary {
   const b = pack(black);
   const sum = (list: { role: PieceSymbol; count: number }[]) =>
     list.reduce((a, x) => a + VALUES[x.role] * x.count, 0);
-  return { white: w, black: b, balance: sum(w) - sum(b) };
+  const balance = fen ? materialBalanceFromFen(fen).balance : sum(w) - sum(b);
+  return { white: w, black: b, balance };
 }
 
 /** The Japanese name of a piece, used in lesson text and hints. */

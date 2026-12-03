@@ -11,6 +11,7 @@
  * structurally impossible rather than something we have to detect afterwards.
  */
 import { joinRoom, selfId } from 'trystero/nostr';
+import type { Color } from 'chess.js';
 import { getRelayConfig } from '../config/site';
 import { P2P_APP_ID } from './roomCodes';
 
@@ -31,12 +32,16 @@ export interface AuthState {
   moves: string[];
   wMs?: number;
   bMs?: number;
+  wPeriods?: number;
+  bPeriods?: number;
+  clockPaused?: boolean;
   turn?: 'w' | 'b';
   hostColor?: 'w' | 'b';
   sentAt?: number;
   clockPresetId?: string;
   spectatorCount?: number;
   reset?: boolean;
+  result?: { winner: Color | null; reason: string } | null;
 }
 
 export interface RoomHandlers {
@@ -92,7 +97,10 @@ export class Room {
   private _status: RoomStatus = 'idle';
   private peers = new Map<string, Peer>();
   private spectators = new Set<string>();
+  private pendingPeers = new Set<string>();
   private opponentId: string | null = null;
+  private reservedOpponentName: string | null = null;
+  private opponentReconnectGrace = false;
   private _isSpectator = false;
   private confirmedPlayer = false;
 
@@ -148,15 +156,38 @@ export class Room {
 
     this.act.hello.onMessage = (data, meta) => {
       if (this.role === 'host') {
-        if (this.opponentId === null && !data?.spectator) {
-          this.opponentId = meta.peerId;
+        const incomingName = String(data?.name ?? '').slice(0, 24);
+        const alreadySpectator = this.spectators.has(meta.peerId);
+        const wasPending = this.pendingPeers.delete(meta.peerId);
+        let promotedOpponent = false;
+
+        // Existing spectators can never be promoted to opponent.
+        if (this.opponentId === null && !alreadySpectator && !data?.spectator) {
+          if (this.opponentReconnectGrace) {
+            const nameMatches =
+              this.reservedOpponentName === null ||
+              (incomingName.length > 0 && incomingName === this.reservedOpponentName);
+            if (nameMatches) {
+              this.opponentId = meta.peerId;
+              this.opponentReconnectGrace = false;
+              this.reservedOpponentName = null;
+              promotedOpponent = true;
+            }
+          } else {
+            this.opponentId = meta.peerId;
+            promotedOpponent = wasPending;
+          }
         }
+
         const isSpec =
-          Boolean(data?.spectator) || (this.opponentId !== null && meta.peerId !== this.opponentId);
+          alreadySpectator ||
+          Boolean(data?.spectator) ||
+          this.opponentId === null ||
+          meta.peerId !== this.opponentId;
         const prev = this.peers.get(meta.peerId);
         const peer: Peer = {
           id: meta.peerId,
-          name: String(data?.name ?? (isSpec ? '観戦者' : 'ゲスト')).slice(0, 24),
+          name: incomingName || (isSpec ? '観戦者' : 'ゲスト'),
           spectator: isSpec,
         };
         this.peers.set(meta.peerId, peer);
@@ -166,11 +197,16 @@ export class Room {
         if (changed && meta.peerId === this.opponentId) {
           this.h.onRenamed?.(peer);
         }
-        if (!data?.reply) {
+        if (!data?.reply || promotedOpponent || wasPending) {
           this.sendHello(meta.peerId, true, isSpec);
         }
-        if (isSpec) {
+        if (promotedOpponent) {
+          this.setStatus('connected');
+          this.h.onPeerJoin?.(peer);
+        } else if (isSpec) {
           this.h.onRequestState?.(meta.peerId);
+        } else if (this.opponentId !== null && this._status !== 'connected') {
+          this.setStatus('connected');
         }
       } else {
         if (data?.role === 'host') {
@@ -181,7 +217,7 @@ export class Room {
             this.confirmedPlayer = true;
             this.setSpectator(false);
           }
-        } else if (this.opponentId === null && !data?.spectator) {
+        } else if (this.opponentId === null && !data?.spectator && !this.spectators.has(meta.peerId)) {
           this.opponentId = meta.peerId;
         }
 
@@ -212,10 +248,9 @@ export class Room {
         if (!data?.reply) {
           this.sendHello(meta.peerId, true);
         }
-      }
-
-      if (this.peers.size > 0 && this._status !== 'connected') {
-        this.setStatus('connected');
+        if (this.opponentId !== null && this._status !== 'connected') {
+          this.setStatus('connected');
+        }
       }
     };
 
@@ -305,6 +340,12 @@ export class Room {
     return this.peers.get(id)?.name ?? 'ゲスト';
   }
 
+  /** Clears the opponent reconnect reservation (e.g. after timeout). */
+  clearOpponentGrace() {
+    this.opponentReconnectGrace = false;
+    this.reservedOpponentName = null;
+  }
+
   /** Round-trip time in ms, or null when the peer is unreachable. */
   async ping(peerId: string): Promise<number | null> {
     try {
@@ -360,12 +401,26 @@ export class Room {
     } else {
       msg = String(details ?? '');
     }
-    this.setStatus(this.peers.size > 0 ? 'connected' : 'failed', msg || undefined);
+    const nextStatus: RoomStatus =
+      this.opponentId !== null
+        ? 'connected'
+        : this.opponentReconnectGrace
+          ? 'reconnecting'
+          : 'failed';
+    this.setStatus(nextStatus, msg || undefined);
   }
 
   private handleJoin(id: string) {
     if (this.role === 'host') {
-      if (this.opponentId === null) {
+      // During reconnect grace, wait for hello to verify whether this is the returning opponent.
+      if (this.opponentId === null && this.opponentReconnectGrace) {
+        this.pendingPeers.add(id);
+        this.peers.set(id, { id, name: '接続中', spectator: true });
+        this.sendHello(id, false);
+        return;
+      }
+
+      if (this.opponentId === null && !this.spectators.has(id)) {
         this.opponentId = id;
       }
       const isSpec = id !== this.opponentId;
@@ -377,8 +432,8 @@ export class Room {
       this.peers.set(id, peer);
       this.syncSpectatorEntry(id, isSpec);
       this.sendHello(id, false, isSpec);
-      this.setStatus('connected');
       if (!isSpec) {
+        this.setStatus('connected');
         this.h.onPeerJoin?.(peer);
       } else {
         this.h.onRequestState?.(id);
@@ -399,14 +454,16 @@ export class Room {
       this.setSpectator(true);
     }
     this.sendHello(id, false);
-    this.setStatus('connected');
     if (id === this.opponentId) {
+      this.setStatus('connected');
       this.h.onPeerJoin?.(peer);
     }
   }
 
   private handleLeave(id: string) {
+    const leavingPeer = this.peers.get(id);
     this.peers.delete(id);
+    this.pendingPeers.delete(id);
     const wasSpectator = this.spectators.delete(id);
     if (wasSpectator) {
       this.h.onSpectatorCount?.(this.spectators.size);
@@ -414,10 +471,20 @@ export class Room {
     const wasOpponent = id === this.opponentId;
     if (wasOpponent) {
       this.opponentId = null;
+      if (this.role === 'host') {
+        this.opponentReconnectGrace = true;
+        if (leavingPeer && leavingPeer.name && leavingPeer.name !== '接続中') {
+          this.reservedOpponentName = leavingPeer.name;
+        }
+      }
       this.h.onPeerLeave?.(id);
+      if (this._status !== 'closed') {
+        this.setStatus('reconnecting');
+      }
+      return;
     }
     if (this.peers.size === 0 && this._status !== 'closed') {
-      this.setStatus(wasOpponent ? 'reconnecting' : 'idle');
+      this.setStatus('idle');
     }
   }
 
@@ -490,7 +557,10 @@ export class Room {
     this.act.req.onMessage = null;
     this.peers.clear();
     this.spectators.clear();
+    this.pendingPeers.clear();
     this.opponentId = null;
+    this.reservedOpponentName = null;
+    this.opponentReconnectGrace = false;
     this._isSpectator = false;
     this.confirmedPlayer = false;
     try {
