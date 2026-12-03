@@ -6,11 +6,11 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { GameView } from '../../components/GameView';
 import { MoveList } from '../../components/MoveList';
 import { Dialog } from '../../components/ui';
-import { useSession, type GradedMove, type MoveGrade } from '../../chess/session';
+import { useSession, type MoveGrade } from '../../chess/session';
 import { clockById } from '../../chess/clock';
 import { useSettings, playerName } from '../../store/settings';
 import { getLevel, levelName, type LevelId } from '../../ai/profile';
-import { gradeGame, summariseReview } from '../../chess/review';
+import { gradeGame, summariseReview, type ReviewResult } from '../../chess/review';
 import { useProgress } from '../../store/progress';
 import { useArchive, buildPgn } from '../../store/archive';
 import * as OpeningsModule from '../../content/openings';
@@ -98,9 +98,9 @@ export function AiGamePage(): React.JSX.Element {
   }, [ai.side]);
 
   const clockCfg = useMemo(() => clockById(clockPresetId), [clockPresetId]);
-  const [finished, setFinished] = useState<null | { winner: Color | 'draw' }>(null);
+  const [resultDialogOpen, setResultDialogOpen] = useState(false);
   const [confirmResignOpen, setConfirmResignOpen] = useState(false);
-  const [review, setReview] = useState<{ moves: GradedMove[]; pending: boolean } | null>(null);
+  const [review, setReview] = useState<ReviewResult | null>(null);
   const [orientation, setOrientation] = useState<Color>(mySide);
 
   const spec = getLevel(ai.level);
@@ -111,8 +111,8 @@ export function AiGamePage(): React.JSX.Element {
     clock: clockCfg,
     humanColor: mySide,
     ai,
-    onGameEnd: (res) => {
-      setFinished({ winner: res.winner ?? 'draw' });
+    onGameEnd: () => {
+      setResultDialogOpen(true);
     },
   });
 
@@ -121,29 +121,36 @@ export function AiGamePage(): React.JSX.Element {
     return detectOpeningSafe(session.moves.map((m) => m.san));
   }, [isCustomStart, session.moves]);
 
-  // Start the clock as soon as the board exists.
+  // Start the clock for the active side as soon as the board exists.
   useEffect(() => {
-    session.clock?.start();
+    if (!session.result.over) {
+      session.clock?.start(session.turn);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session.clock]);
 
-  // Run the review and archive the game once the result is known.
+  // Run the review and archive the game once the game ends; closing the dialog does not abort review.
   useEffect(() => {
-    if (!finished) return;
+    if (!session.result.over) return;
+    setResultDialogOpen(true);
+    const winner: Color | 'draw' = session.result.winner ?? 'draw';
     addGame();
-    const won = finished.winner === mySide;
+    const won = winner === mySide;
     if (won) {
       useProgress.getState().grantAchievement('first-win');
-      if (HIGH_LEVELS.has(ai.level)) {
+      if (!isCustomStart && HIGH_LEVELS.has(ai.level)) {
         triggerAchievement('beat-advanced');
       }
     }
-    useProgress.setState((s) => ({
-      aiRating: Math.max(
-        600,
-        Math.round(s.aiRating + (won ? 12 : finished.winner === 'draw' ? 2 : -10)),
-      ),
-    }));
-    const result = finished.winner === 'draw' ? '1/2-1/2' : finished.winner === 'w' ? '1-0' : '0-1';
+    if (!isCustomStart) {
+      useProgress.setState((s) => ({
+        aiRating: Math.max(
+          600,
+          Math.round(s.aiRating + (won ? 12 : winner === 'draw' ? 2 : -10)),
+        ),
+      }));
+    }
+    const result = winner === 'draw' ? '1/2-1/2' : winner === 'w' ? '1-0' : '0-1';
     saveGame({
       mode: 'ai',
       date: new Date().toISOString(),
@@ -165,12 +172,14 @@ export function AiGamePage(): React.JSX.Element {
     const controller = new AbortController();
     if (ai.blunderDetection && !isCustomStart) {
       setReview({ moves: [], pending: true });
-      void gradeGame(session.moves, ai, mySide, controller.signal).then((r) => {
+      void gradeGame(session.moves, ai, mySide, controller.signal, startFen).then((r) => {
         if (controller.signal.aborted) return;
         setReview(r);
+        if (r.failed) return;
         const humanMoves = r.moves.filter((m) => m.color === mySide);
+        const allGraded = humanMoves.every((m) => m.grade !== undefined);
         const humanBlunders = humanMoves.filter((m) => m.grade === 'blunder');
-        if (won && humanMoves.length > 0 && humanBlunders.length === 0) {
+        if (won && !isCustomStart && humanMoves.length > 0 && allGraded && humanBlunders.length === 0) {
           triggerAchievement('no-blunder');
         }
       });
@@ -180,7 +189,7 @@ export function AiGamePage(): React.JSX.Element {
     return () => controller.abort();
     // Only once per finished game.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [finished]);
+  }, [session.result.over]);
 
   const bad = useMemo(
     () => (review?.moves ?? []).filter((m) => m.grade === 'blunder' || m.grade === 'mistake'),
@@ -239,7 +248,7 @@ export function AiGamePage(): React.JSX.Element {
             <button
               className="btn btn--sm"
               onClick={() => session.takeback()}
-              disabled={session.ply === 0}
+              disabled={session.ply === 0 || session.result.over}
             >
               1手戻す
             </button>
@@ -288,9 +297,9 @@ export function AiGamePage(): React.JSX.Element {
       </Dialog>
 
       <Dialog
-        open={!!finished}
+        open={resultDialogOpen && session.result.over}
         title="対局終了"
-        onClose={() => setFinished(null)}
+        onClose={() => setResultDialogOpen(false)}
         footer={
           <>
             <button className="btn" onClick={() => nav('/play/ai')}>
@@ -303,9 +312,8 @@ export function AiGamePage(): React.JSX.Element {
               className="btn btn--primary"
               onClick={() => {
                 session.reset();
-                setFinished(null);
+                setResultDialogOpen(false);
                 setReview(null);
-                session.clock?.start();
               }}
             >
               もう一度
@@ -315,15 +323,17 @@ export function AiGamePage(): React.JSX.Element {
       >
         <div className="result-body">
           <p className="result-title">
-            {finished?.winner === mySide
+            {session.result.winner === mySide
               ? 'あなたの勝ちです'
-              : finished?.winner === 'draw'
+              : !session.result.winner
                 ? '引き分け'
                 : '敗北しました'}
           </p>
           <p className="dim">{session.result.reason}</p>
           {review?.pending ? (
             <p className="dim">指手を評価しています…</p>
+          ) : review?.failed ? (
+            <p className="dim">指手の評価を完了できませんでした。</p>
           ) : review ? (
             bad.length > 0 ? (
               <div className="review-box">

@@ -71,6 +71,8 @@ export interface ProgressState {
 
 const KEY = 'progress';
 const START_RATING = 1000;
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 /** Rating update after a solve, with a bonus for fast correct answers. */
 export function glickoLite(
@@ -139,6 +141,24 @@ function isPlainRecord(v: unknown): v is Record<string, unknown> {
 
 function finiteNumber(v: unknown): number | null {
   return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
+function isSafeKey(key: string): boolean {
+  return key.length > 0 && !DANGEROUS_KEYS.has(key);
+}
+
+function isValidDayKey(v: unknown): v is string {
+  if (typeof v !== 'string' || !DAY_RE.test(v)) return false;
+  const [y, m, d] = v.split('-').map(Number);
+  const dt = new Date(y, m - 1, d);
+  return dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === d;
+}
+
+function pickNewerDay(current: string, incoming: unknown): string {
+  const validCurrent = isValidDayKey(current) ? current : '';
+  if (!isValidDayKey(incoming)) return validCurrent;
+  if (!validCurrent) return incoming;
+  return incoming > validCurrent ? incoming : validCurrent;
 }
 
 interface Persisted {
@@ -308,7 +328,7 @@ export const useProgress = create<ProgressState>()((set, get) => ({
     if (unlockedClass > cur.unlockedClass || unlockedClass >= 1) {
       get().grantAchievement('class-clear');
     }
-    if (LESSONS.length > 0 && Object.values(lessons).filter(Boolean).length >= LESSONS.length) {
+    if (LESSONS.length > 0 && LESSONS.every((l) => Boolean(lessons[l.id]))) {
       get().grantAchievement('all-lessons');
     }
     scheduleSave();
@@ -364,18 +384,29 @@ export const useProgress = create<ProgressState>()((set, get) => ({
 
     const cur = get();
 
-    const lessons: Record<string, boolean> = { ...cur.lessons };
+    const lessons: Record<string, boolean> = Object.create(null);
+    for (const [k, v] of Object.entries(cur.lessons)) {
+      if (isSafeKey(k) && v) lessons[k] = true;
+    }
     if (isPlainRecord(data.lessons)) {
       for (const [k, v] of Object.entries(data.lessons)) {
+        if (!isSafeKey(k)) continue;
         if (typeof v === 'boolean' && v) {
           lessons[k] = true;
         }
       }
     }
 
-    const classTests: Record<number, { passed: boolean; score: number }> = { ...cur.classTests };
+    const classTests: Record<number, { passed: boolean; score: number }> = Object.create(null);
+    for (const [k, v] of Object.entries(cur.classTests)) {
+      const level = Number(k);
+      if (isSafeKey(k) && Number.isInteger(level) && level >= 0) {
+        classTests[level] = v;
+      }
+    }
     if (isPlainRecord(data.classTests)) {
       for (const [k, v] of Object.entries(data.classTests)) {
+        if (!isSafeKey(k)) continue;
         const level = Number(k);
         if (
           Number.isInteger(level) &&
@@ -390,9 +421,13 @@ export const useProgress = create<ProgressState>()((set, get) => ({
       }
     }
 
-    const openings: Record<string, number> = { ...cur.openings };
+    const openings: Record<string, number> = Object.create(null);
+    for (const [k, v] of Object.entries(cur.openings)) {
+      if (isSafeKey(k)) openings[k] = v;
+    }
     if (isPlainRecord(data.openings)) {
       for (const [k, v] of Object.entries(data.openings)) {
+        if (!isSafeKey(k)) continue;
         const num = finiteNumber(v);
         if (num !== null) {
           const normalized = num > 1 ? Math.min(1, num / 100) : Math.max(0, num);
@@ -401,10 +436,13 @@ export const useProgress = create<ProgressState>()((set, get) => ({
       }
     }
 
-    const cards: Record<string, SrsCard> = { ...cur.cards };
+    const cards: Record<string, SrsCard> = Object.create(null);
+    for (const [k, v] of Object.entries(cur.cards)) {
+      if (isSafeKey(k)) cards[k] = v;
+    }
     if (isPlainRecord(data.cards)) {
       for (const [k, v] of Object.entries(data.cards)) {
-        if (!isPlainRecord(v)) continue;
+        if (!isSafeKey(k) || !isPlainRecord(v)) continue;
         const reps = finiteNumber(v.reps);
         const lapses = finiteNumber(v.lapses);
         const ease = finiteNumber(v.ease);
@@ -412,6 +450,7 @@ export const useProgress = create<ProgressState>()((set, get) => ({
         const due = finiteNumber(v.due);
         if (
           typeof v.id === 'string' &&
+          isSafeKey(v.id) &&
           reps !== null &&
           lapses !== null &&
           ease !== null &&
@@ -447,13 +486,16 @@ export const useProgress = create<ProgressState>()((set, get) => ({
       }
     }
 
-    const daily: Record<string, { solved: number; date: string }> = { ...cur.daily };
+    const daily: Record<string, { solved: number; date: string }> = Object.create(null);
+    for (const [k, v] of Object.entries(cur.daily)) {
+      if (isSafeKey(k)) daily[k] = v;
+    }
     if (isPlainRecord(data.daily)) {
       for (const [k, v] of Object.entries(data.daily)) {
-        if (!isPlainRecord(v)) continue;
+        if (!isSafeKey(k) || !isPlainRecord(v)) continue;
         const solved = finiteNumber(v.solved);
         if (solved !== null && solved >= 0) {
-          const date = typeof v.date === 'string' && v.date ? v.date : k;
+          const date = isValidDayKey(v.date) ? v.date : k;
           const prev = daily[k]?.solved ?? 0;
           daily[k] = { solved: Math.max(prev, Math.floor(solved)), date };
         }
@@ -468,12 +510,67 @@ export const useProgress = create<ProgressState>()((set, get) => ({
     const gamesTodayVal = finiteNumber(data.gamesToday);
     const totalGamesVal = finiteNumber(data.totalGames);
 
+    const nextStreak =
+      streakVal !== null ? Math.max(cur.streak, Math.max(0, Math.floor(streakVal))) : cur.streak;
+    const nextLastActiveDay = pickNewerDay(cur.lastActiveDay, data.lastActiveDay);
+    const nextUnlockedClass =
+      unlockedClassVal !== null
+        ? Math.max(cur.unlockedClass, Math.max(0, Math.min(8, Math.floor(unlockedClassVal))))
+        : cur.unlockedClass;
+    const nextGamesDay = pickNewerDay(cur.gamesDay, data.gamesDay);
+    const incomingGamesDay = isValidDayKey(data.gamesDay) ? data.gamesDay : '';
+    const currentGamesDay = isValidDayKey(cur.gamesDay) ? cur.gamesDay : '';
+    const sanitizedGamesToday = gamesTodayVal !== null ? Math.max(0, Math.floor(gamesTodayVal)) : null;
+    let nextGamesToday = cur.gamesToday;
+    if (sanitizedGamesToday !== null && incomingGamesDay) {
+      if (!currentGamesDay || incomingGamesDay > currentGamesDay) {
+        nextGamesToday = sanitizedGamesToday;
+      } else if (incomingGamesDay === currentGamesDay) {
+        nextGamesToday = Math.max(cur.gamesToday, sanitizedGamesToday);
+      }
+    }
+    const nextTotalGames =
+      totalGamesVal !== null
+        ? Math.max(cur.totalGames, Math.max(0, Math.floor(totalGamesVal)))
+        : cur.totalGames;
+
+    // Re-evaluate achievement conditions against merged progress data.
+    if (Object.values(lessons).some(Boolean)) {
+      achievementSet.add('first-lesson');
+    }
+    if (nextUnlockedClass >= 1) {
+      achievementSet.add('class-clear');
+    }
+    if (LESSONS.length > 0 && LESSONS.every((l) => Boolean(lessons[l.id]))) {
+      achievementSet.add('all-lessons');
+    }
+    const totalSolved = Object.values(daily).reduce((sum, d) => sum + d.solved, 0);
+    if (totalSolved >= 20) {
+      achievementSet.add('puzzles-20');
+    }
+    if (totalSolved >= 50) {
+      achievementSet.add('puzzles-50');
+    }
+    if (nextStreak >= 3) {
+      achievementSet.add('streak-3');
+    }
+    if (nextStreak >= 7) {
+      achievementSet.add('streak-7');
+    }
+    const masteredOpenings = Object.values(openings).filter((val) => val >= 0.8).length;
+    if (masteredOpenings >= 1) {
+      achievementSet.add('opening-master');
+    }
+    if (masteredOpenings >= 3) {
+      achievementSet.add('opening-3');
+    }
+    if (nextTotalGames >= 10) {
+      achievementSet.add('ten-games');
+    }
+
     const next: Persisted = {
-      streak: streakVal !== null ? Math.max(cur.streak, Math.max(0, Math.floor(streakVal))) : cur.streak,
-      lastActiveDay:
-        typeof data.lastActiveDay === 'string' && data.lastActiveDay
-          ? data.lastActiveDay
-          : cur.lastActiveDay,
+      streak: nextStreak,
+      lastActiveDay: nextLastActiveDay,
       puzzleRating:
         puzzleRatingVal !== null
           ? Math.round(Math.max(600, Math.min(2600, puzzleRatingVal)))
@@ -486,23 +583,16 @@ export const useProgress = create<ProgressState>()((set, get) => ({
         aiRatingVal !== null
           ? Math.round(Math.max(600, Math.min(2600, aiRatingVal)))
           : cur.aiRating,
-      lessons,
-      unlockedClass:
-        unlockedClassVal !== null
-          ? Math.max(cur.unlockedClass, Math.max(0, Math.min(8, Math.floor(unlockedClassVal))))
-          : cur.unlockedClass,
-      classTests,
-      openings,
-      cards,
+      lessons: { ...lessons },
+      unlockedClass: nextUnlockedClass,
+      classTests: { ...classTests },
+      openings: { ...openings },
+      cards: { ...cards },
       achievements: Array.from(achievementSet),
-      daily,
-      gamesToday:
-        gamesTodayVal !== null ? Math.max(0, Math.floor(gamesTodayVal)) : cur.gamesToday,
-      gamesDay: typeof data.gamesDay === 'string' ? data.gamesDay : cur.gamesDay,
-      totalGames:
-        totalGamesVal !== null
-          ? Math.max(cur.totalGames, Math.max(0, Math.floor(totalGamesVal)))
-          : cur.totalGames,
+      daily: { ...daily },
+      gamesToday: nextGamesToday,
+      gamesDay: nextGamesDay,
+      totalGames: nextTotalGames,
     };
 
     set({ ...next, loaded: true });

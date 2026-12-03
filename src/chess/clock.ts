@@ -79,8 +79,10 @@ export class Clock {
     this.state = { w: initialSide(cfg), b: initialSide(cfg) };
   }
 
-  start(): void {
-    this.running = this.running ?? this.pausedSide ?? 'w';
+  start(side?: 'w' | 'b'): void {
+    const target = side ?? this.running ?? this.pausedSide ?? 'w';
+    if (this.state[target].flagged) return;
+    this.running = target;
     this.pausedSide = null;
     this.since = this.cfg.mode === 'untimed' ? null : performance.now();
     if (this.timer === null) {

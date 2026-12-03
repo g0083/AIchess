@@ -334,6 +334,9 @@
   letter-spacing: 0.01em;
   min-height: 30px;
   white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .movelist__move:hover {
   background: var(--paper-sunken);
@@ -592,8 +595,17 @@
 
 /* 4. Landscape mobile / compact window (max-height: 560px and landscape) */
 @media (orientation: landscape) and (max-height: 560px) {
-  .app__brand span {
+  .app__brand span:not(.app__brand-mark) {
     display: none;
+  }
+  .app__header .topnav {
+    display: flex;
+    gap: 4px;
+  }
+  .app__header .topnav__item {
+    min-height: 28px;
+    padding: 0 var(--sp-2);
+    font-size: var(--fs-xs);
   }
   .app__header {
     height: calc(36px + var(--safe-t));
@@ -747,6 +759,11 @@
 .game-shell--tabletop {
   height: 100%;
   min-height: 0;
+}
+.game-shell--tabletop .game-shell__players {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
 }
 .game-shell--tabletop .game-shell__players > :first-child {
   transform: rotate(180deg);

@@ -9,12 +9,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Chess, type Color, type Square } from 'chess.js';
 import { Room, type AuthState, type Peer, type RoomStatus } from './Room';
-import { Clock, clockById, type ClockConfig } from '../chess/clock';
+import { Clock, clockById, type ClockConfig, type SideClockState } from '../chess/clock';
 import type { GradedMove } from '../chess/session';
 
 const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 const CHAT_LIMIT = 80;
 const RECONNECT_GRACE_SECONDS = 60;
+const HOST_SESSION_PREFIX = 'aichess:p2p:host:';
 
 export type OfferState = 'none' | 'sent' | 'received';
 export type HostSideChoice = 'w' | 'b' | 'random';
@@ -50,6 +51,7 @@ export interface P2PApi {
   myTurn: boolean;
   finished: boolean;
   finishedReason: string;
+  winner: Color | null;
   chat: ChatLine[];
   unreadChat: number;
   clearUnreadChat: () => void;
@@ -71,7 +73,7 @@ export interface P2PApi {
   rematchState: OfferState;
   restart: () => void;
   clockRead: (c: Color) => number;
-  close: () => void;
+  close: (clearSession?: boolean) => void;
 }
 
 export interface UseP2POptions {
@@ -84,9 +86,40 @@ export interface UseP2POptions {
   onFinish?: (result: '1-0' | '0-1' | '1/2-1/2', moves: GradedMove[], reason: string) => void;
 }
 
+interface ClockSnapshot {
+  wMs?: number;
+  bMs?: number;
+  wPeriods?: number;
+  bPeriods?: number;
+}
+
+interface GameResult {
+  winner: Color | null;
+  reason: string;
+}
+
+interface PersistedHostState {
+  roomCode: string;
+  hostColor: Color;
+  moves: string[];
+  clockPresetId?: string;
+  wMs?: number;
+  bMs?: number;
+  wPeriods?: number;
+  bPeriods?: number;
+  finished: boolean;
+  result?: GameResult | null;
+  clockSnapshots?: ClockSnapshot[];
+}
+
 interface GuestClockSync {
   wMs: number;
   bMs: number;
+  wPeriods?: number;
+  bPeriods?: number;
+  clockPaused: boolean;
+  mode: ClockConfig['mode'];
+  periodMs: number;
   turn: Color;
   syncedAt: number;
   running: boolean;
@@ -113,28 +146,181 @@ function resolveHostSide(choice?: HostSideChoice): Color {
   return 'w';
 }
 
+function hostSessionKey(code: string): string {
+  return `${HOST_SESSION_PREFIX}${code.toUpperCase()}`;
+}
+
+function readHostSession(code: string): PersistedHostState | null {
+  if (!code || typeof sessionStorage === 'undefined') return null;
+  try {
+    const raw = sessionStorage.getItem(hostSessionKey(code));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedHostState>;
+    if (
+      !parsed ||
+      parsed.roomCode !== code.toUpperCase() ||
+      (parsed.hostColor !== 'w' && parsed.hostColor !== 'b') ||
+      !Array.isArray(parsed.moves)
+    ) {
+      return null;
+    }
+    return {
+      roomCode: parsed.roomCode,
+      hostColor: parsed.hostColor,
+      moves: parsed.moves.filter((m): m is string => typeof m === 'string'),
+      clockPresetId: typeof parsed.clockPresetId === 'string' ? parsed.clockPresetId : undefined,
+      wMs: typeof parsed.wMs === 'number' ? parsed.wMs : undefined,
+      bMs: typeof parsed.bMs === 'number' ? parsed.bMs : undefined,
+      wPeriods: typeof parsed.wPeriods === 'number' ? parsed.wPeriods : undefined,
+      bPeriods: typeof parsed.bPeriods === 'number' ? parsed.bPeriods : undefined,
+      finished: Boolean(parsed.finished),
+      result: parsed.result ?? null,
+      clockSnapshots: Array.isArray(parsed.clockSnapshots) ? parsed.clockSnapshots : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeHostSession(code: string, data: PersistedHostState): void {
+  if (!code || typeof sessionStorage === 'undefined') return;
+  try {
+    sessionStorage.setItem(hostSessionKey(code), JSON.stringify(data));
+  } catch {
+    /* ignore storage quota or private mode errors */
+  }
+}
+
+function clearHostSession(code: string): void {
+  if (!code || typeof sessionStorage === 'undefined') return;
+  try {
+    sessionStorage.removeItem(hostSessionKey(code));
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+function captureClockSnapshot(clock: Clock): ClockSnapshot {
+  clock.refresh();
+  const w = clock.read('w');
+  const b = clock.read('b');
+  return {
+    wMs: Number.isFinite(w.remaining) ? Math.round(w.remaining) : undefined,
+    bMs: Number.isFinite(b.remaining) ? Math.round(b.remaining) : undefined,
+    wPeriods: clock.cfg.mode === 'byoyomi' ? w.periodsLeft : undefined,
+    bPeriods: clock.cfg.mode === 'byoyomi' ? b.periodsLeft : undefined,
+  };
+}
+
+function restoreClockSnapshot(clock: Clock, snap: ClockSnapshot): void {
+  clock.pause();
+  const internal = clock as unknown as { state?: Record<'w' | 'b', SideClockState> };
+  if (!internal.state) return;
+  if (typeof snap.wMs === 'number' && Number.isFinite(snap.wMs)) {
+    internal.state.w.remaining = Math.max(0, snap.wMs);
+    internal.state.w.flagged = false;
+    internal.state.w.canSave = false;
+  }
+  if (typeof snap.bMs === 'number' && Number.isFinite(snap.bMs)) {
+    internal.state.b.remaining = Math.max(0, snap.bMs);
+    internal.state.b.flagged = false;
+    internal.state.b.canSave = false;
+  }
+  if (typeof snap.wPeriods === 'number') {
+    internal.state.w.periodsLeft = Math.max(0, snap.wPeriods);
+  }
+  if (typeof snap.bPeriods === 'number') {
+    internal.state.b.periodsLeft = Math.max(0, snap.bPeriods);
+  }
+}
+
+function replayMoves(sans: string[]): { chess: Chess; moves: GradedMove[]; ok: boolean } {
+  const chess = new Chess();
+  const moves: GradedMove[] = [];
+  for (const san of sans) {
+    try {
+      const mv = chess.move(san);
+      if (!mv) return { chess, moves, ok: false };
+      moves.push({
+        ply: moves.length + 1,
+        san: mv.san,
+        from: mv.from as Square,
+        to: mv.to as Square,
+        piece: mv.piece,
+        captured: (mv as { captured?: typeof mv.piece }).captured,
+        color: mv.color,
+        fen: chess.fen(),
+        castle: mv.flags.includes('k') || mv.flags.includes('q'),
+        enPassant: mv.flags.includes('e'),
+      });
+    } catch {
+      return { chess, moves, ok: false };
+    }
+  }
+  return { chess, moves, ok: true };
+}
+
 export function useP2P(opts: UseP2POptions): P2PApi {
   const { code, role, myName } = opts;
 
-  const chessRef = useRef(new Chess());
-  const clockRef = useRef<Clock>(new Clock(opts.clock));
-  const clockCfgRef = useRef(opts.clock);
-  clockCfgRef.current = opts.clock;
-  const clockPresetIdRef = useRef(opts.clockPresetId);
-  clockPresetIdRef.current = opts.clockPresetId;
+  const restoredRef = useRef<PersistedHostState | null | undefined>(undefined);
+  if (restoredRef.current === undefined) {
+    restoredRef.current = role === 'host' ? readHostSession(code) : null;
+  }
+  const restored = restoredRef.current;
+
+  const initialReplay = useRef<{ chess: Chess; moves: GradedMove[] } | null>(null);
+  if (initialReplay.current === null) {
+    if (restored && restored.moves.length > 0) {
+      const r = replayMoves(restored.moves);
+      initialReplay.current = { chess: r.chess, moves: r.moves };
+    } else {
+      initialReplay.current = { chess: new Chess(), moves: [] };
+    }
+  }
+
+  const chessRef = useRef<Chess>(initialReplay.current.chess);
+  const clockRef = useRef<Clock | null>(null);
+  if (clockRef.current === null) {
+    const initialClockCfg =
+      restored?.clockPresetId ? clockById(restored.clockPresetId) : opts.clock;
+    const clk = new Clock(initialClockCfg);
+    if (restored) {
+      restoreClockSnapshot(clk, {
+        wMs: restored.wMs,
+        bMs: restored.bMs,
+        wPeriods: restored.wPeriods,
+        bPeriods: restored.bPeriods,
+      });
+    }
+    clockRef.current = clk;
+  }
+
+  const clockCfgRef = useRef(
+    restored?.clockPresetId ? clockById(restored.clockPresetId) : opts.clock,
+  );
+  if (!restored?.clockPresetId) {
+    clockCfgRef.current = opts.clock;
+  }
+  const clockPresetIdRef = useRef(restored?.clockPresetId ?? opts.clockPresetId);
+  if (!restored?.clockPresetId) {
+    clockPresetIdRef.current = opts.clockPresetId;
+  }
   const onFinishRef = useRef(opts.onFinish);
   onFinishRef.current = opts.onFinish;
 
   const roomRef = useRef<Room | null>(null);
-  const movesRef = useRef<GradedMove[]>([]);
-  const savedRef = useRef(false);
+  const movesRef = useRef<GradedMove[]>(initialReplay.current.moves);
+  const clockSnapshotsRef = useRef<ClockSnapshot[]>(restored?.clockSnapshots ?? []);
+  const savedRef = useRef(Boolean(restored?.finished));
+  const resultRef = useRef<GameResult | null>(restored?.result ?? null);
   const chatIdRef = useRef(0);
   const clockSyncRef = useRef<GuestClockSync | null>(null);
   const reconnectTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const hadConnectedRef = useRef(false);
+  const hadConnectedRef = useRef(Boolean(restored && restored.moves.length > 0));
 
   const [hostColor, setHostColor] = useState<Color>(() =>
-    role === 'host' ? resolveHostSide(opts.hostSide) : 'w',
+    role === 'host' ? (restored?.hostColor ?? resolveHostSide(opts.hostSide)) : 'w',
   );
   const [ready, setReady] = useState(false);
   const [status, setStatus] = useState<RoomStatus>('idle');
@@ -144,11 +330,12 @@ export function useP2P(opts: UseP2POptions): P2PApi {
   const [spectatorCount, setSpectatorCount] = useState(0);
   const [isSpectator, setIsSpectator] = useState(false);
   const [reconnectSecondsLeft, setReconnectSecondsLeft] = useState<number | null>(null);
-  const [fen, setFen] = useState(chessRef.current.fen());
-  const [moves, setMoves] = useState<GradedMove[]>([]);
-  const [cursor, setCursor] = useState(0);
-  const [finished, setFinished] = useState(false);
-  const [finishedReason, setFinishedReason] = useState('');
+  const [fen, setFen] = useState(() => chessRef.current.fen());
+  const [moves, setMoves] = useState<GradedMove[]>(() => movesRef.current);
+  const [cursor, setCursor] = useState(() => movesRef.current.length);
+  const [finished, setFinished] = useState(() => Boolean(restored?.finished));
+  const [finishedReason, setFinishedReason] = useState(() => restored?.result?.reason ?? '');
+  const [winner, setWinner] = useState<Color | null>(() => restored?.result?.winner ?? null);
   const [chat, setChat] = useState<ChatLine[]>([]);
   const [unreadChat, setUnreadChat] = useState(0);
   const [drawOfferState, setDrawOfferState] = useState<OfferState>('none');
@@ -176,6 +363,74 @@ export function useP2P(opts: UseP2POptions): P2PApi {
   const rematchStateRef = useRef(rematchState);
   rematchStateRef.current = rematchState;
 
+  const persistHostSession = useCallback(() => {
+    if (role !== 'host' || !code) return;
+    const snap = captureClockSnapshot(clockRef.current!);
+    writeHostSession(code, {
+      roomCode: code.toUpperCase(),
+      hostColor: hostColorRef.current,
+      moves: movesRef.current.map((m) => m.san),
+      clockPresetId: clockPresetIdRef.current,
+      wMs: snap.wMs,
+      bMs: snap.bMs,
+      wPeriods: snap.wPeriods,
+      bPeriods: snap.bPeriods,
+      finished: finishedRef.current,
+      result: resultRef.current,
+      clockSnapshots: clockSnapshotsRef.current,
+    });
+  }, [role, code]);
+
+  const pauseGuestClock = useCallback(() => {
+    const sync = clockSyncRef.current;
+    if (!sync || sync.untimed || !sync.running) return;
+    const elapsed = performance.now() - sync.syncedAt;
+    let nextW = sync.wMs;
+    let nextB = sync.bMs;
+    let nextWPeriods = sync.wPeriods;
+    let nextBPeriods = sync.bPeriods;
+    if (sync.turn === 'w' && Number.isFinite(nextW)) {
+      nextW -= elapsed;
+      if (sync.mode === 'byoyomi' && sync.periodMs > 0 && nextW <= 0 && nextWPeriods !== undefined) {
+        while (nextW <= 0 && nextWPeriods > 0) {
+          nextWPeriods -= 1;
+          nextW += sync.periodMs;
+        }
+      }
+      nextW = Math.max(0, nextW);
+    } else if (sync.turn === 'b' && Number.isFinite(nextB)) {
+      nextB -= elapsed;
+      if (sync.mode === 'byoyomi' && sync.periodMs > 0 && nextB <= 0 && nextBPeriods !== undefined) {
+        while (nextB <= 0 && nextBPeriods > 0) {
+          nextBPeriods -= 1;
+          nextB += sync.periodMs;
+        }
+      }
+      nextB = Math.max(0, nextB);
+    }
+    clockSyncRef.current = {
+      ...sync,
+      wMs: nextW,
+      bMs: nextB,
+      wPeriods: nextWPeriods,
+      bPeriods: nextBPeriods,
+      syncedAt: performance.now(),
+      running: false,
+      clockPaused: true,
+    };
+  }, []);
+
+  const resumeGuestClock = useCallback(() => {
+    const sync = clockSyncRef.current;
+    if (!sync || sync.untimed || finishedRef.current) return;
+    clockSyncRef.current = {
+      ...sync,
+      syncedAt: performance.now(),
+      running: true,
+      clockPaused: false,
+    };
+  }, []);
+
   const clearReconnectTimer = useCallback(() => {
     if (reconnectTimerRef.current !== null) {
       clearInterval(reconnectTimerRef.current);
@@ -185,56 +440,65 @@ export function useP2P(opts: UseP2POptions): P2PApi {
   }, []);
 
   const buildAuthState = useCallback((reset?: boolean): AuthState => {
-    clockRef.current.refresh();
-    const wRem = clockRef.current.read('w').remaining;
-    const bRem = clockRef.current.read('b').remaining;
+    const clk = clockRef.current!;
+    const snap = captureClockSnapshot(clk);
     const last = movesRef.current[movesRef.current.length - 1];
     return {
       fen: chessRef.current.fen(),
       ply: movesRef.current.length,
       lastMove: last ? `${last.from}${last.to}` : null,
       moves: movesRef.current.map((m) => m.san),
-      wMs: Number.isFinite(wRem) ? Math.round(wRem) : undefined,
-      bMs: Number.isFinite(bRem) ? Math.round(bRem) : undefined,
+      wMs: snap.wMs,
+      bMs: snap.bMs,
+      wPeriods: snap.wPeriods,
+      bPeriods: snap.bPeriods,
+      clockPaused: clk.runningSide() === null && !finishedRef.current,
       turn: chessRef.current.turn(),
       hostColor: hostColorRef.current,
       sentAt: Date.now(),
       clockPresetId: clockPresetIdRef.current,
       spectatorCount: roomRef.current?.spectatorCount() ?? 0,
+      result: reset ? null : resultRef.current,
       ...(reset ? { reset: true } : {}),
     };
   }, []);
 
   /** Applies a validated move locally and records it. */
-  const commit = useCallback((from: string, to: string, promotion?: string) => {
-    const c = chessRef.current;
-    const candidates = c.moves({ verbose: true }).filter((m) => m.from === from && m.to === to);
-    if (candidates.length === 0) return false;
-    const legal =
-      (promotion ? candidates.find((m) => m.promotion === promotion) : undefined) ?? candidates[0];
-    const mv = c.move({ from, to, promotion: legal.promotion });
-    if (!mv) return false;
-    const next = c.fen();
-    const rec: GradedMove = {
-      ply: movesRef.current.length + 1,
-      san: mv.san,
-      from: mv.from as Square,
-      to: mv.to as Square,
-      piece: mv.piece,
-      captured: (mv as { captured?: typeof mv.piece }).captured,
-      color: mv.color,
-      fen: next,
-      castle: mv.flags.includes('k') || mv.flags.includes('q'),
-      enPassant: mv.flags.includes('e'),
-    };
-    movesRef.current = [...movesRef.current, rec];
-    setMoves(movesRef.current);
-    setFen(next);
-    setCursor(movesRef.current.length);
-    clockRef.current.onMovePlayed(mv.color);
-    clockRef.current.turn(c.turn());
-    return true;
-  }, []);
+  const commit = useCallback(
+    (from: string, to: string, promotion?: string) => {
+      const c = chessRef.current;
+      const candidates = c.moves({ verbose: true }).filter((m) => m.from === from && m.to === to);
+      if (candidates.length === 0) return false;
+      const legal =
+        (promotion ? candidates.find((m) => m.promotion === promotion) : undefined) ?? candidates[0];
+      const preMoveSnap = captureClockSnapshot(clockRef.current!);
+      const mv = c.move({ from, to, promotion: legal.promotion });
+      if (!mv) return false;
+      clockSnapshotsRef.current = [...clockSnapshotsRef.current, preMoveSnap];
+      const next = c.fen();
+      const rec: GradedMove = {
+        ply: movesRef.current.length + 1,
+        san: mv.san,
+        from: mv.from as Square,
+        to: mv.to as Square,
+        piece: mv.piece,
+        captured: (mv as { captured?: typeof mv.piece }).captured,
+        color: mv.color,
+        fen: next,
+        castle: mv.flags.includes('k') || mv.flags.includes('q'),
+        enPassant: mv.flags.includes('e'),
+      };
+      movesRef.current = [...movesRef.current, rec];
+      setMoves(movesRef.current);
+      setFen(next);
+      setCursor(movesRef.current.length);
+      clockRef.current!.onMovePlayed(mv.color);
+      clockRef.current!.turn(c.turn());
+      persistHostSession();
+      return true;
+    },
+    [persistHostSession],
+  );
 
   /** Host-only: rewind 1 or 2 plies so the requester gets their turn back, then broadcast. */
   const applyTakeback = useCallback(
@@ -243,59 +507,61 @@ export function useP2P(opts: UseP2POptions): P2PApi {
       const curTurn = chessRef.current.turn();
       const wantUndo = curTurn === requesterColor ? 2 : 1;
       const undoCount = Math.min(wantUndo, movesRef.current.length);
-      const keep = movesRef.current.slice(0, movesRef.current.length - undoCount);
+      const keepLen = movesRef.current.length - undoCount;
+      const keep = movesRef.current.slice(0, keepLen);
 
-      const replay = new Chess();
-      const rebuilt: GradedMove[] = [];
-      for (const item of keep) {
-        const mv = replay.move(item.san);
-        if (!mv) break;
-        rebuilt.push({
-          ply: rebuilt.length + 1,
-          san: mv.san,
-          from: mv.from as Square,
-          to: mv.to as Square,
-          piece: mv.piece,
-          captured: (mv as { captured?: typeof mv.piece }).captured,
-          color: mv.color,
-          fen: replay.fen(),
-          castle: mv.flags.includes('k') || mv.flags.includes('q'),
-          enPassant: mv.flags.includes('e'),
-        });
-      }
+      const snapToRestore = clockSnapshotsRef.current[keepLen];
+      clockSnapshotsRef.current = clockSnapshotsRef.current.slice(0, keepLen);
+
+      const { chess: replay, moves: rebuilt } = replayMoves(keep.map((item) => item.san));
 
       chessRef.current = replay;
       movesRef.current = rebuilt;
       setMoves(rebuilt);
       setFen(replay.fen());
       setCursor(rebuilt.length);
+      takebackStateRef.current = 'none';
+      drawOfferStateRef.current = 'none';
       setTakebackState('none');
       setDrawOfferState('none');
-      clockRef.current.turn(replay.turn());
+      if (snapToRestore) {
+        restoreClockSnapshot(clockRef.current!, snapToRestore);
+      }
+      clockRef.current!.turn(replay.turn());
+      persistHostSession();
       roomRef.current?.sendState(buildAuthState(true));
     },
-    [role, buildAuthState],
+    [role, buildAuthState, persistHostSession],
   );
 
   const finishGame = useCallback(
-    (winner: Color | 'draw', reason: string) => {
+    (winnerArg: Color | 'draw', reason: string) => {
       if (savedRef.current) return;
       savedRef.current = true;
       finishedRef.current = true;
+      const winnerColor: Color | null = winnerArg === 'draw' ? null : winnerArg;
+      resultRef.current = { winner: winnerColor, reason };
+      setWinner(winnerColor);
       clearReconnectTimer();
       setFinished(true);
       setFinishedReason(reason);
+      drawOfferStateRef.current = 'none';
+      takebackStateRef.current = 'none';
       setDrawOfferState('none');
       setTakebackState('none');
-      clockRef.current.stop();
+      clockRef.current!.stop();
       if (clockSyncRef.current) {
-        clockSyncRef.current = { ...clockSyncRef.current, running: false };
+        clockSyncRef.current = { ...clockSyncRef.current, running: false, clockPaused: false };
+      }
+      if (role === 'host') {
+        persistHostSession();
+        roomRef.current?.sendState(buildAuthState(false));
       }
       const result: '1-0' | '0-1' | '1/2-1/2' =
-        winner === 'draw' ? '1/2-1/2' : winner === 'w' ? '1-0' : '0-1';
+        winnerArg === 'draw' ? '1/2-1/2' : winnerArg === 'w' ? '1-0' : '0-1';
       onFinishRef.current?.(result, movesRef.current, reason);
     },
-    [clearReconnectTimer],
+    [clearReconnectTimer, role, buildAuthState, persistHostSession],
   );
 
   const restartWithOption = useCallback(
@@ -307,20 +573,29 @@ export function useP2P(opts: UseP2POptions): P2PApi {
         setHostColor(nextHostColor);
       }
       clearReconnectTimer();
+      if (role === 'host') {
+        clearHostSession(code);
+      }
       chessRef.current = new Chess();
       movesRef.current = [];
+      clockSnapshotsRef.current = [];
       savedRef.current = false;
       finishedRef.current = false;
+      resultRef.current = null;
       clockSyncRef.current = null;
+      drawOfferStateRef.current = 'none';
+      takebackStateRef.current = 'none';
+      rematchStateRef.current = 'none';
       setMoves([]);
       setCursor(0);
       setFen(chessRef.current.fen());
       setFinished(false);
       setFinishedReason('');
+      setWinner(null);
       setDrawOfferState('none');
       setTakebackState('none');
       setRematchState('none');
-      clockRef.current.dispose();
+      clockRef.current!.dispose();
       clockRef.current = new Clock(clockCfgRef.current);
       setClockGen((g) => g + 1);
       if (readyRef.current) {
@@ -330,17 +605,32 @@ export function useP2P(opts: UseP2POptions): P2PApi {
         roomRef.current?.sendState(buildAuthState(true));
       }
     },
-    [role, buildAuthState, clearReconnectTimer],
+    [role, code, buildAuthState, clearReconnectTimer],
   );
 
   const restart = useCallback(() => {
     restartWithOption(false);
   }, [restartWithOption]);
 
+  // Persist latest host clock and board state before page reload/unload.
+  useEffect(() => {
+    if (role !== 'host' || !code) return;
+    const onUnload = () => {
+      if (movesRef.current.length > 0 || hadConnectedRef.current) {
+        persistHostSession();
+      }
+    };
+    window.addEventListener('pagehide', onUnload);
+    window.addEventListener('beforeunload', onUnload);
+    return () => {
+      window.removeEventListener('pagehide', onUnload);
+      window.removeEventListener('beforeunload', onUnload);
+    };
+  }, [role, code, persistHostSession]);
+
   // --- room lifecycle ----------------------------------------------------
   useEffect(() => {
     if (!code) return;
-    hadConnectedRef.current = false;
     isSpectatorRef.current = false;
     setIsSpectator(false);
     setSpectatorCount(0);
@@ -373,14 +663,15 @@ export function useP2P(opts: UseP2POptions): P2PApi {
         setReady(true);
         setStatusDetail(undefined);
         if (role === 'host') {
-          if (!finishedRef.current) {
-            if (wasReconnecting) {
-              clockRef.current.resume(chessRef.current.turn());
-            } else if (clockRef.current.runningSide() === null) {
-              clockRef.current.start();
+          if (!finishedRef.current && takebackStateRef.current === 'none') {
+            if (wasReconnecting || movesRef.current.length > 0) {
+              clockRef.current!.resume(chessRef.current.turn());
+            } else if (clockRef.current!.runningSide() === null) {
+              clockRef.current!.start();
             }
           }
-          room.sendState(buildAuthState(false), p.id);
+          persistHostSession();
+          room.sendState(buildAuthState(false));
         } else {
           room.requestState();
         }
@@ -388,27 +679,18 @@ export function useP2P(opts: UseP2POptions): P2PApi {
       onPeerLeave: () => {
         setPeer(null);
         setReady(false);
+        drawOfferStateRef.current = 'none';
+        takebackStateRef.current = 'none';
+        rematchStateRef.current = 'none';
         setDrawOfferState('none');
         setTakebackState('none');
         setRematchState('none');
         if (hadConnectedRef.current && !finishedRef.current) {
-          clockRef.current.pause();
-          if (clockSyncRef.current && clockSyncRef.current.running) {
-            const sync = clockSyncRef.current;
-            const elapsed = performance.now() - sync.syncedAt;
-            clockSyncRef.current = {
-              ...sync,
-              wMs:
-                sync.turn === 'w' && Number.isFinite(sync.wMs)
-                  ? Math.max(0, sync.wMs - elapsed)
-                  : sync.wMs,
-              bMs:
-                sync.turn === 'b' && Number.isFinite(sync.bMs)
-                  ? Math.max(0, sync.bMs - elapsed)
-                  : sync.bMs,
-              syncedAt: performance.now(),
-              running: false,
-            };
+          clockRef.current!.pause();
+          pauseGuestClock();
+          if (role === 'host') {
+            persistHostSession();
+            room.sendState(buildAuthState(false));
           }
           clearReconnectTimer();
           let left = RECONNECT_GRACE_SECONDS;
@@ -417,8 +699,13 @@ export function useP2P(opts: UseP2POptions): P2PApi {
             left -= 1;
             if (left <= 0) {
               clearReconnectTimer();
-              setStatus('idle');
               setStatusDetail('相手の再接続がタイムアウトしました');
+              room.clearOpponentGrace();
+              if (!isSpectatorRef.current) {
+                finishGame(myColorRef.current, '相手の切断により終局');
+              } else {
+                setStatus('idle');
+              }
             } else {
               setReconnectSecondsLeft(left);
             }
@@ -455,48 +742,30 @@ export function useP2P(opts: UseP2POptions): P2PApi {
         if (state.reset) {
           savedRef.current = false;
           finishedRef.current = false;
+          resultRef.current = null;
+          drawOfferStateRef.current = 'none';
+          takebackStateRef.current = 'none';
+          rematchStateRef.current = 'none';
           setFinished(false);
           setFinishedReason('');
+          setWinner(null);
           setDrawOfferState('none');
           setTakebackState('none');
           setRematchState('none');
         }
 
+        const prevLen = movesRef.current.length;
         let synced = false;
         if (Array.isArray(state.moves)) {
-          const replay = new Chess();
-          const rebuilt: GradedMove[] = [];
-          let ok = true;
-          for (const san of state.moves) {
-            try {
-              const mv = replay.move(san);
-              if (!mv) {
-                ok = false;
-                break;
-              }
-              rebuilt.push({
-                ply: rebuilt.length + 1,
-                san: mv.san,
-                from: mv.from as Square,
-                to: mv.to as Square,
-                piece: mv.piece,
-                captured: (mv as { captured?: typeof mv.piece }).captured,
-                color: mv.color,
-                fen: replay.fen(),
-                castle: mv.flags.includes('k') || mv.flags.includes('q'),
-                enPassant: mv.flags.includes('e'),
-              });
-            } catch {
-              ok = false;
-              break;
-            }
-          }
+          const { chess: replay, moves: rebuilt, ok } = replayMoves(state.moves);
           if (ok && replay.fen() === state.fen) {
             chessRef.current = replay;
             movesRef.current = rebuilt;
             setMoves(rebuilt);
             setFen(replay.fen());
-            setCursor(rebuilt.length);
+            if (rebuilt.length !== prevLen || state.reset) {
+              setCursor(rebuilt.length);
+            }
             synced = true;
           }
         }
@@ -508,25 +777,37 @@ export function useP2P(opts: UseP2POptions): P2PApi {
             return;
           }
           setFen(state.fen);
-          setCursor(movesRef.current.length);
+          if (state.reset) {
+            setCursor(movesRef.current.length);
+          }
         }
 
-        const presetUntimed =
-          state.clockPresetId !== undefined && clockById(state.clockPresetId).mode === 'untimed';
+        const presetCfg =
+          state.clockPresetId !== undefined ? clockById(state.clockPresetId) : clockCfgRef.current;
         const untimed =
-          presetUntimed ||
+          presetCfg.mode === 'untimed' ||
           (state.wMs === undefined &&
             state.bMs === undefined &&
             clockCfgRef.current.mode === 'untimed');
+        const paused = Boolean(state.clockPaused);
         if (untimed || (typeof state.wMs === 'number' && typeof state.bMs === 'number')) {
           clockSyncRef.current = {
             wMs: typeof state.wMs === 'number' ? state.wMs : Infinity,
             bMs: typeof state.bMs === 'number' ? state.bMs : Infinity,
+            wPeriods: state.wPeriods,
+            bPeriods: state.bPeriods,
+            clockPaused: paused,
+            mode: presetCfg.mode,
+            periodMs: presetCfg.periodMs,
             turn: state.turn ?? chessRef.current.turn(),
             syncedAt: performance.now(),
-            running: !finishedRef.current,
+            running: !finishedRef.current && !paused && !state.result,
             untimed,
           };
+        }
+
+        if (state.result && !finishedRef.current) {
+          finishGame(state.result.winner ?? 'draw', state.result.reason);
         }
       },
       onChat: (_id, name, text) => {
@@ -542,34 +823,62 @@ export function useP2P(opts: UseP2POptions): P2PApi {
       onDraw: (action) => {
         if (finishedRef.current || isSpectatorRef.current) return;
         if (action === 'offer') {
+          drawOfferStateRef.current = 'received';
           setDrawOfferState('received');
         } else if (action === 'accept') {
+          if (drawOfferStateRef.current !== 'sent') return;
+          drawOfferStateRef.current = 'none';
           setDrawOfferState('none');
           finishGame('draw', '合意');
         } else if (action === 'decline') {
+          if (drawOfferStateRef.current !== 'sent') return;
+          drawOfferStateRef.current = 'none';
           setDrawOfferState('none');
         }
       },
       onTakeback: (action) => {
         if (finishedRef.current || isSpectatorRef.current) return;
         if (action === 'offer') {
+          takebackStateRef.current = 'received';
           setTakebackState('received');
+          if (role === 'host') {
+            clockRef.current!.pause();
+            room.sendState(buildAuthState(false));
+          } else {
+            pauseGuestClock();
+          }
         } else if (action === 'accept') {
+          if (takebackStateRef.current !== 'sent') return;
+          takebackStateRef.current = 'none';
           setTakebackState('none');
           if (role === 'host') {
             applyTakeback(hostColorRef.current);
           }
         } else if (action === 'decline') {
+          if (takebackStateRef.current !== 'sent') return;
+          takebackStateRef.current = 'none';
           setTakebackState('none');
+          if (role === 'host') {
+            if (!finishedRef.current && readyRef.current) {
+              clockRef.current!.resume(chessRef.current.turn());
+              room.sendState(buildAuthState(false));
+            }
+          } else {
+            resumeGuestClock();
+          }
         }
       },
       onRematch: (action) => {
         if (!finishedRef.current || isSpectatorRef.current) return;
         if (action === 'offer') {
+          rematchStateRef.current = 'received';
           setRematchState('received');
         } else if (action === 'accept') {
+          if (rematchStateRef.current !== 'sent') return;
           restartWithOption(true);
         } else if (action === 'decline') {
+          if (rematchStateRef.current !== 'sent') return;
+          rematchStateRef.current = 'none';
           setRematchState('none');
         }
       },
@@ -589,14 +898,14 @@ export function useP2P(opts: UseP2POptions): P2PApi {
       clearReconnectTimer();
       room.close();
       roomRef.current = null;
-      clockRef.current.dispose();
+      clockRef.current!.dispose();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [code, role, myName]);
 
   // Clock: start on connect and keep ticking for display.
   useEffect(() => {
-    const c = clockRef.current;
+    const c = clockRef.current!;
     const unsub = c.subscribe(
       () => {
         c.refresh();
@@ -608,17 +917,27 @@ export function useP2P(opts: UseP2POptions): P2PApi {
         }
       },
     );
-    if (readyRef.current && !finishedRef.current && c.runningSide() === null) {
-      c.start();
+    if (
+      readyRef.current &&
+      !finishedRef.current &&
+      takebackStateRef.current === 'none' &&
+      c.runningSide() === null
+    ) {
+      c.resume(chessRef.current.turn());
     }
     return unsub;
   }, [finishGame, role, clockGen]);
 
   useEffect(() => {
-    if (ready && !finished && clockRef.current.runningSide() === null) {
-      clockRef.current.start();
+    if (
+      ready &&
+      !finished &&
+      takebackState === 'none' &&
+      clockRef.current!.runningSide() === null
+    ) {
+      clockRef.current!.resume(chessRef.current.turn());
     }
-  }, [ready, finished]);
+  }, [ready, finished, takebackState]);
 
   // Ping, so the player can see the link quality.
   useEffect(() => {
@@ -697,7 +1016,7 @@ export function useP2P(opts: UseP2POptions): P2PApi {
   );
 
   const resign = useCallback(() => {
-    if (finishedRef.current || isSpectatorRef.current) return;
+    if (!readyRef.current || finishedRef.current || isSpectatorRef.current) return;
     roomRef.current?.sendResign();
     finishGame(myColorRef.current === 'w' ? 'b' : 'w', '投了');
   }, [finishGame]);
@@ -712,6 +1031,7 @@ export function useP2P(opts: UseP2POptions): P2PApi {
       return;
     }
     roomRef.current?.sendDraw('offer');
+    drawOfferStateRef.current = 'sent';
     setDrawOfferState('sent');
   }, []);
 
@@ -720,6 +1040,7 @@ export function useP2P(opts: UseP2POptions): P2PApi {
       return;
     }
     roomRef.current?.sendDraw('accept');
+    drawOfferStateRef.current = 'none';
     setDrawOfferState('none');
     finishGame('draw', '合意');
   }, [finishGame]);
@@ -728,6 +1049,7 @@ export function useP2P(opts: UseP2POptions): P2PApi {
     if (drawOfferStateRef.current === 'received') {
       roomRef.current?.sendDraw('decline');
     }
+    drawOfferStateRef.current = 'none';
     setDrawOfferState('none');
   }, []);
 
@@ -737,19 +1059,27 @@ export function useP2P(opts: UseP2POptions): P2PApi {
       !readyRef.current ||
       isSpectatorRef.current ||
       takebackStateRef.current !== 'none' ||
-      movesRef.current.length === 0
+      !movesRef.current.some((m) => m.color === myColorRef.current)
     ) {
       return;
     }
     roomRef.current?.sendTakeback('offer');
+    takebackStateRef.current = 'sent';
     setTakebackState('sent');
-  }, []);
+    if (role === 'host') {
+      clockRef.current!.pause();
+      roomRef.current?.sendState(buildAuthState(false));
+    } else {
+      pauseGuestClock();
+    }
+  }, [role, buildAuthState, pauseGuestClock]);
 
   const acceptTakeback = useCallback(() => {
     if (finishedRef.current || isSpectatorRef.current || takebackStateRef.current !== 'received') {
       return;
     }
     roomRef.current?.sendTakeback('accept');
+    takebackStateRef.current = 'none';
     setTakebackState('none');
     if (role === 'host') {
       const guestColor: Color = hostColorRef.current === 'w' ? 'b' : 'w';
@@ -758,11 +1088,23 @@ export function useP2P(opts: UseP2POptions): P2PApi {
   }, [role, applyTakeback]);
 
   const declineTakeback = useCallback(() => {
-    if (takebackStateRef.current === 'received') {
+    const wasReceived = takebackStateRef.current === 'received';
+    if (wasReceived) {
       roomRef.current?.sendTakeback('decline');
     }
+    takebackStateRef.current = 'none';
     setTakebackState('none');
-  }, []);
+    if (wasReceived) {
+      if (role === 'host') {
+        if (!finishedRef.current && readyRef.current) {
+          clockRef.current!.resume(chessRef.current.turn());
+          roomRef.current?.sendState(buildAuthState(false));
+        }
+      } else {
+        resumeGuestClock();
+      }
+    }
+  }, [role, buildAuthState, resumeGuestClock]);
 
   const requestRematch = useCallback(() => {
     if (
@@ -774,6 +1116,7 @@ export function useP2P(opts: UseP2POptions): P2PApi {
       return;
     }
     roomRef.current?.sendRematch('offer');
+    rematchStateRef.current = 'sent';
     setRematchState('sent');
   }, []);
 
@@ -789,6 +1132,7 @@ export function useP2P(opts: UseP2POptions): P2PApi {
     if (rematchStateRef.current === 'received') {
       roomRef.current?.sendRematch('decline');
     }
+    rematchStateRef.current = 'none';
     setRematchState('none');
   }, []);
 
@@ -843,21 +1187,35 @@ export function useP2P(opts: UseP2POptions): P2PApi {
         if (sync.untimed) return Infinity;
         const base = side === 'w' ? sync.wMs : sync.bMs;
         if (!Number.isFinite(base)) return Infinity;
-        if (sync.running && !finishedRef.current && sync.turn === side) {
-          return Math.max(0, base - (performance.now() - sync.syncedAt));
+        if (sync.running && !sync.clockPaused && !finishedRef.current && sync.turn === side) {
+          let rem = base - (performance.now() - sync.syncedAt);
+          if (sync.mode === 'byoyomi' && sync.periodMs > 0 && rem <= 0) {
+            let periods = (side === 'w' ? sync.wPeriods : sync.bPeriods) ?? 0;
+            while (rem <= 0 && periods > 0) {
+              periods -= 1;
+              rem += sync.periodMs;
+            }
+          }
+          return Math.max(0, rem);
         }
         return Math.max(0, base);
       }
-      return clockRef.current.read(side).remaining;
+      return clockRef.current!.read(side).remaining;
     },
     [role],
   );
 
-  const close = useCallback(() => {
-    clearReconnectTimer();
-    roomRef.current?.close();
-    clockRef.current.dispose();
-  }, [clearReconnectTimer]);
+  const close = useCallback(
+    (clearSession?: boolean) => {
+      if (clearSession && role === 'host') {
+        clearHostSession(code);
+      }
+      clearReconnectTimer();
+      roomRef.current?.close();
+      clockRef.current!.dispose();
+    },
+    [clearReconnectTimer, role, code],
+  );
 
   return {
     ready,
@@ -883,6 +1241,7 @@ export function useP2P(opts: UseP2POptions): P2PApi {
     myTurn,
     finished,
     finishedReason,
+    winner,
     chat,
     unreadChat,
     clearUnreadChat,

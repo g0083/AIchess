@@ -32,7 +32,7 @@ interface ArchiveState {
   toggleFavourite: (id: string) => void;
   remove: (id: string) => void;
   setTags: (id: string, tags: string[]) => void;
-  clear: () => void;
+  clear: () => Promise<void>;
 }
 
 const KEY = 'archive';
@@ -89,6 +89,10 @@ function compareDateDesc(a: ArchivedGame, b: ArchivedGame): number {
     return tb - ta;
   }
   return b.date.localeCompare(a.date);
+}
+
+function escapePgnTagValue(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]+/g, ' ');
 }
 
 export const useArchive = create<ArchiveState>()((set, get) => ({
@@ -165,9 +169,9 @@ export const useArchive = create<ArchiveState>()((set, get) => ({
     persistNow(games);
   },
 
-  clear: () => {
+  clear: async () => {
     set({ games: [], loaded: true });
-    persistNow([]);
+    await idbSet(KEY, { games: [] });
   },
 }));
 
@@ -188,19 +192,32 @@ export function buildPgn(opts: {
     d.getDate(),
   ).padStart(2, '0')}`;
   const head = [
-    `[Event "${opts.event}"]`,
-    `[Site "${opts.site ?? '将棋盤チェス'}"]`,
-    `[Date "${date}"]`,
-    opts.timeControl ? `[TimeControl "${opts.timeControl}"]` : '',
-    ...(opts.fen ? ['[SetUp "1"]', `[FEN "${opts.fen}"]`] : []),
-    `[White "${opts.white}"]`,
-    `[Black "${opts.black}"]`,
-    `[Result "${opts.result}"]`,
+    `[Event "${escapePgnTagValue(opts.event)}"]`,
+    `[Site "${escapePgnTagValue(opts.site ?? '将棋盤チェス')}"]`,
+    `[Date "${escapePgnTagValue(date)}"]`,
+    opts.timeControl ? `[TimeControl "${escapePgnTagValue(opts.timeControl)}"]` : '',
+    ...(opts.fen ? ['[SetUp "1"]', `[FEN "${escapePgnTagValue(opts.fen)}"]`] : []),
+    `[White "${escapePgnTagValue(opts.white)}"]`,
+    `[Black "${escapePgnTagValue(opts.black)}"]`,
+    `[Result "${escapePgnTagValue(opts.result)}"]`,
   ].filter(Boolean);
+
+  const fenParts = opts.fen ? opts.fen.trim().split(/\s+/) : [];
+  const startsWithBlack = fenParts[1] === 'b';
+  const parsedMoveNum = Number.parseInt(fenParts[5] ?? '1', 10);
+  const startMoveNum = Number.isInteger(parsedMoveNum) && parsedMoveNum > 0 ? parsedMoveNum : 1;
 
   const tokens: string[] = [];
   opts.moves.forEach((san, i) => {
-    if (i % 2 === 0) tokens.push(`${i / 2 + 1}.`);
+    if (startsWithBlack) {
+      if (i === 0) {
+        tokens.push(`${startMoveNum}...`);
+      } else if (i % 2 === 1) {
+        tokens.push(`${startMoveNum + (i + 1) / 2}.`);
+      }
+    } else if (i % 2 === 0) {
+      tokens.push(`${startMoveNum + i / 2}.`);
+    }
     tokens.push(san);
   });
   tokens.push(opts.result);

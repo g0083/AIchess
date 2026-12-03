@@ -8,12 +8,13 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { Board, pieceDataUri, toKey, type ShapeHint } from './Board';
 import { Icon, ICONS } from './ui';
 import { formatClock } from '../chess/clock';
+import { formatSan } from '../chess/notation';
 import type { PieceRole } from '../chess/pieces';
 import { materialSummary, PIECE_JA, type Color, type PieceSymbol } from '../chess/rules';
 import type { SessionApi } from '../chess/session';
 import { playSound } from '../chess/sound';
 import { evalLabelJa, evalToRatio } from '../ai/stockfish';
-import { useSettings } from '../store/settings';
+import { useSettings, type PieceSetId } from '../store/settings';
 import {
   explainMove,
   explainOpponentThreat,
@@ -30,6 +31,26 @@ const SYMBOL_TO_ROLE: Record<PieceSymbol, PieceRole> = {
   n: 'knight',
   p: 'pawn',
 };
+
+const BOARD_PIECE_VALUES: Record<string, number> = {
+  q: 9,
+  r: 5,
+  b: 3,
+  n: 3,
+  p: 1,
+};
+
+function fenMaterialBalance(fen: string): number {
+  const placement = fen.split(' ')[0] ?? '';
+  let balance = 0;
+  for (const ch of placement) {
+    const lower = ch.toLowerCase();
+    const val = BOARD_PIECE_VALUES[lower];
+    if (!val) continue;
+    balance += ch === lower ? -val : val;
+  }
+  return balance;
+}
 
 export interface PlayerInfo {
   name: string;
@@ -55,6 +76,8 @@ export interface GameViewProps {
   banner?: ReactNode;
   onExit?: () => void;
   exitLabel?: string;
+  /** Blocks board input and byoyomi save actions while paused or flipping. */
+  locked?: boolean;
 }
 
 type ExtendedSession = SessionApi & {
@@ -82,7 +105,10 @@ export function GameView(props: GameViewProps): React.JSX.Element {
   const showEval = props.showEval ?? false;
   const showClocks = props.showClocks ?? true;
   const allowHint = props.allowHint ?? true;
+  const locked = props.locked ?? false;
   const theme = useSettings((s) => s.theme);
+  const pieceSet = useSettings((s) => s.pieceSet);
+  const notationLang = useSettings((s) => s.notationLang);
   const hintLevel = useSettings((s) => s.ai.hintLevel);
   const highlightLastMove = useSettings((s) => s.highlightLastMove);
   const coachExplanation = useSettings((s) => s.coachExplanation);
@@ -93,15 +119,21 @@ export function GameView(props: GameViewProps): React.JSX.Element {
   const [hintLoading, setHintLoading] = useState(false);
   const analysedFenRef = useRef<string | null>(null);
 
-  const interactive = !result.over && isLive && (youAre === null || turn === youAre);
-  const summary = useMemo(() => materialSummary(session.moves), [session.moves]);
-  const whiteAdv = summary.balance > 0 ? summary.balance : 0;
-  const blackAdv = summary.balance < 0 ? -summary.balance : 0;
+  const interactive = !result.over && isLive && !locked && (youAre === null || turn === youAre);
+  const visibleMoves = useMemo(
+    () => session.moves.slice(0, session.cursor),
+    [session.moves, session.cursor],
+  );
+  const summary = useMemo(() => materialSummary(visibleMoves), [visibleMoves]);
+  const boardBalance = useMemo(() => fenMaterialBalance(displayFen), [displayFen]);
+  const whiteAdv = boardBalance > 0 ? boardBalance : 0;
+  const blackAdv = boardBalance < 0 ? -boardBalance : 0;
 
   // Keyboard shortcuts for move navigation and board flip
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (document.querySelector('[role="dialog"], .promo-overlay')) return;
       const target = e.target as HTMLElement | null;
       if (target) {
         const tag = target.tagName;
@@ -253,6 +285,8 @@ export function GameView(props: GameViewProps): React.JSX.Element {
               summary={summary.black}
               advantage={blackAdv}
               theme={theme}
+              pieceSet={pieceSet}
+              locked={locked}
               onSave={session.saveByoyomi}
             />
             <PlayerCard
@@ -264,6 +298,8 @@ export function GameView(props: GameViewProps): React.JSX.Element {
               summary={summary.white}
               advantage={whiteAdv}
               theme={theme}
+              pieceSet={pieceSet}
+              locked={locked}
               onSave={session.saveByoyomi}
             />
           </>
@@ -278,6 +314,8 @@ export function GameView(props: GameViewProps): React.JSX.Element {
               summary={summary.white}
               advantage={whiteAdv}
               theme={theme}
+              pieceSet={pieceSet}
+              locked={locked}
               onSave={session.saveByoyomi}
             />
             <PlayerCard
@@ -289,6 +327,8 @@ export function GameView(props: GameViewProps): React.JSX.Element {
               summary={summary.black}
               advantage={blackAdv}
               theme={theme}
+              pieceSet={pieceSet}
+              locked={locked}
               onSave={session.saveByoyomi}
             />
           </>
@@ -339,7 +379,7 @@ export function GameView(props: GameViewProps): React.JSX.Element {
           <div className="card card--pad coach-card">
             <div className="coach-card__head">
               <span className="badge badge--brass">AIコーチのアドバイス</span>
-              <span className="coach-card__san num">{coachAdvice.san}</span>
+              <span className="coach-card__san num">{formatSan(coachAdvice.san, notationLang)}</span>
             </div>
             <h4 style={{ margin: '6px 0 2px', fontSize: '0.95rem' }}>{coachAdvice.title}</h4>
             <p style={{ margin: 0, fontSize: '0.85rem' }}>{coachAdvice.reason}</p>
@@ -402,6 +442,8 @@ function PlayerCard({
   summary,
   advantage,
   theme,
+  pieceSet,
+  locked,
   onSave,
 }: {
   info: PlayerInfo;
@@ -412,6 +454,8 @@ function PlayerCard({
   summary: { role: PieceSymbol; count: number }[];
   advantage: number;
   theme: string;
+  pieceSet: PieceSetId;
+  locked: boolean;
   onSave: () => void;
 }): React.JSX.Element {
   const low = clock !== null && Number.isFinite(clock.remaining) && clock.remaining < 30_000;
@@ -443,7 +487,7 @@ function PlayerCard({
               >
                 <img
                   className="captured-piece__icon"
-                  src={pieceDataUri(SYMBOL_TO_ROLE[s.role], capturedColor, theme)}
+                  src={pieceDataUri(SYMBOL_TO_ROLE[s.role], capturedColor, theme, pieceSet)}
                   alt={PIECE_JA[s.role]}
                   width={17}
                   height={17}
@@ -459,7 +503,7 @@ function PlayerCard({
         <span className={`clock${active ? ' clock--active' : ''}${low ? ' clock--low' : ''}`}>
           <span className="clock__time">{formatClock(clock.remaining)}</span>
           {clock.canSave ? (
-            <button className="clock__save" onClick={onSave}>
+            <button type="button" className="clock__save" onClick={onSave} disabled={locked}>
               残す
             </button>
           ) : clock.periodsLeft > 0 ? (

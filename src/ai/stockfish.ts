@@ -55,6 +55,7 @@ export class Engine {
   private readyReject: ((err: Error) => void) | null = null;
   private initPromise: Promise<void> | null = null;
   private searchQueue: Promise<unknown> = Promise.resolve();
+  private searchGen = 0;
   private disposed = false;
 
   readonly status: EngineStatus = { ready: false, loading: false, variant: 'lite' };
@@ -208,13 +209,15 @@ export class Engine {
   }): Promise<{ bestmove: string; infos: SearchInfo[] }> {
     if (!this.worker) throw new Error('エンジンが起動していません');
 
+    const myGen = ++this.searchGen;
+
     // Ask any currently running search to wind down so the queue advances quickly.
     if (this.resolveSearch) {
       this.raw('stop');
     }
 
     const run = async (): Promise<{ bestmove: string; infos: SearchInfo[] }> => {
-      if (this.disposed || !this.worker) {
+      if (this.disposed || !this.worker || myGen !== this.searchGen) {
         return { bestmove: '', infos: [] };
       }
 
@@ -265,6 +268,7 @@ export class Engine {
 
   quit(): void {
     this.disposed = true;
+    this.searchGen += 1;
     if (this.readyReject) {
       const rej = this.readyReject;
       this.readyResolve = null;
@@ -317,8 +321,9 @@ export function parseInfo(line: string, sideToMove: 'w' | 'b'): SearchInfo | nul
     const i = parts.indexOf(k);
     return i >= 0 ? parts[i + 1] : undefined;
   };
-  const depth = Number(get('depth') ?? 0);
-  if (!Number.isFinite(depth) || depth <= 0) return null;
+  const depthStr = get('depth');
+  const depth = depthStr !== undefined ? Number(depthStr) : 0;
+  if (!Number.isFinite(depth) || depth < 0) return null;
 
   const cpStr = get('cp');
   const mateStr = get('mate');

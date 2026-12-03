@@ -32,6 +32,8 @@ export function QrScanner({
   const lastDecodeRef = useRef(0);
   const doneRef = useRef(false);
   const genRef = useRef(0);
+  const onResultRef = useRef(onResult);
+  onResultRef.current = onResult;
 
   const [error, setError] = useState('');
   const [manual, setManual] = useState('');
@@ -165,7 +167,7 @@ export function QrScanner({
           if (text) {
             doneRef.current = true;
             stop();
-            onResult(text);
+            onResultRef.current(text);
             return;
           }
           scheduleNext();
@@ -183,7 +185,7 @@ export function QrScanner({
         }
       }
     },
-    [onResult, stop],
+    [stop],
   );
 
   useEffect(() => {
@@ -195,7 +197,7 @@ export function QrScanner({
     if (!manual.trim()) return;
     doneRef.current = true;
     stop();
-    onResult(manual.trim());
+    onResultRef.current(manual.trim());
   };
 
   return (

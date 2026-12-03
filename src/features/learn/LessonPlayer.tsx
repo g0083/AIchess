@@ -55,9 +55,9 @@ export function LessonPlayer({ lesson }: { lesson: Lesson }): React.JSX.Element 
     }
   }, [taskFen]);
 
-  // Legal destinations, only while the task is active.
+  // Legal destinations, only while the task is active and not snapping back.
   const dests = useMemo(() => {
-    if (phase !== 'task' || taskDone) return {};
+    if (phase !== 'task' || taskDone || taskWrong) return {};
     try {
       const c = new Chess(taskFen);
       const out: Record<string, string[]> = {};
@@ -66,7 +66,7 @@ export function LessonPlayer({ lesson }: { lesson: Lesson }): React.JSX.Element 
     } catch {
       return {};
     }
-  }, [taskFen, phase, taskDone]);
+  }, [taskFen, phase, taskDone, taskWrong]);
 
   const step = lesson.steps[page];
   const question = quiz[qIndex];
@@ -153,11 +153,12 @@ export function LessonPlayer({ lesson }: { lesson: Lesson }): React.JSX.Element 
           <div className="board-col" style={{ justifyContent: 'center' }}>
             <Board
               fen={taskFen}
-              turn={taskDone ? null : turn}
+              turn={taskDone || taskWrong ? null : turn}
               orientation={orientation}
               dests={dests}
-              viewOnly={taskDone}
+              viewOnly={taskDone || taskWrong}
               onMove={(from, to, promo) => {
+                if (taskDone || taskWrong) return;
                 const c = new Chess(taskFen);
                 const candidates = c.moves({ verbose: true }).filter((m) => m.from === from && m.to === to);
                 if (candidates.length === 0) return;
@@ -197,6 +198,7 @@ export function LessonPlayer({ lesson }: { lesson: Lesson }): React.JSX.Element 
               onClick={() => {
                 clearTimer();
                 setTaskFen(task.fen);
+                setTaskDone(false);
                 setTaskWrong(false);
               }}
             >

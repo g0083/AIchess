@@ -71,6 +71,8 @@ export interface BoardProps {
   check?: Color | null;
   /** Enables Chessground premove when true. */
   allowPremove?: boolean;
+  /** Side controlled by the local player when premove is enabled. */
+  myColor?: Color | null;
   onMove?: (from: CgKey, to: CgKey, promotion?: string) => void;
   onSelect?: (key: CgKey) => void;
   onDrawChange?: (shapes: ShapeHint[]) => void;
@@ -78,6 +80,39 @@ export interface BoardProps {
   className?: string;
   ariaLabel?: string;
 }
+
+interface MovableSnapshot {
+  viewOnly: boolean;
+  turn: Color | null;
+  dests?: Record<string, string[]>;
+  showMoveHints: boolean;
+  allowPremove: boolean;
+  myColor: Color | null;
+}
+
+function buildMovableConfig(cfg: MovableSnapshot) {
+  const premoveActive = Boolean(cfg.allowPremove && cfg.myColor && !cfg.viewOnly);
+  const color = cfg.viewOnly
+    ? undefined
+    : premoveActive && cfg.myColor
+      ? cgColor(cfg.myColor)
+      : cfg.turn
+        ? cgColor(cfg.turn)
+        : undefined;
+  const dests =
+    cfg.viewOnly || (premoveActive && cfg.turn !== cfg.myColor)
+      ? new Map<CgKey, CgKey[]>()
+      : toDests(cfg.dests);
+  return {
+    free: false,
+    color,
+    dests,
+    showDests: !cfg.viewOnly && cfg.showMoveHints,
+  };
+}
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 const PROMO_OPTIONS: { role: 'q' | 'n' | 'r' | 'b'; pieceRole: PieceRole; label: string }[] = [
   { role: 'q', pieceRole: 'queen', label: 'クイーン' },
@@ -101,10 +136,41 @@ export function PromotionDialog({
   onSelect,
   onCancel,
 }: PromotionDialogProps): React.JSX.Element {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const queenBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
+    const prevFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     queenBtnRef.current?.focus();
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Tab') return;
+      const root = dialogRef.current;
+      if (!root) return;
+      const focusable = Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+      if (focusable.length === 0) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement;
+      if (e.shiftKey) {
+        if (active === first || !root.contains(active)) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else {
+        if (active === last || !root.contains(active)) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      prevFocus?.focus();
+    };
   }, []);
 
   const pieceColor = cgColor(color);
@@ -116,7 +182,13 @@ export function PromotionDialog({
         if (e.target === e.currentTarget) onCancel();
       }}
     >
-      <div className="promo-dialog" role="dialog" aria-modal="true" aria-label="成る駒を選択">
+      <div
+        ref={dialogRef}
+        className="promo-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-label="成る駒を選択"
+      >
         <p className="promo-dialog__title">成る駒を選択</p>
         <div className="promo-dialog__pieces">
           {PROMO_OPTIONS.map((item) => (
@@ -163,6 +235,7 @@ export function Board(props: BoardProps): React.JSX.Element {
     viewOnly = false,
     check = null,
     allowPremove = false,
+    myColor = null,
     onMove,
     onSelect,
     onDrawChange,
@@ -188,8 +261,32 @@ export function Board(props: BoardProps): React.JSX.Element {
   const showCoordinates = useSettings((s) => s.showCoordinates);
   const showMoveHints = useSettings((s) => s.showMoveHints);
   const [pendingPromo, setPendingPromo] = useState<{ from: CgKey; to: CgKey; color: Color } | null>(null);
+  const pendingPromoRef = useRef(pendingPromo);
+  pendingPromoRef.current = pendingPromo;
   const fenRef = useRef(fen);
   fenRef.current = fen;
+
+  const premoveActive = Boolean(allowPremove && myColor && !viewOnly);
+  const effectiveTurnColor = premoveActive
+    ? cgColor(turn ?? (myColor === 'w' ? 'b' : 'w'))
+    : cgColor(turn ?? orientation);
+
+  const movableConfigRef = useRef<MovableSnapshot>({
+    viewOnly,
+    turn,
+    dests,
+    showMoveHints,
+    allowPremove,
+    myColor,
+  });
+  movableConfigRef.current = {
+    viewOnly,
+    turn,
+    dests,
+    showMoveHints,
+    allowPremove,
+    myColor,
+  };
 
   // Re-emit the artwork when the theme or pieceSet changes; the colours are
   // baked into the SVG data URIs.
@@ -254,14 +351,14 @@ export function Board(props: BoardProps): React.JSX.Element {
     const api = Chessground(el, {
       fen,
       orientation: cgColor(orientation),
-      turnColor: cgColor(turn ?? orientation),
+      turnColor: effectiveTurnColor,
       coordinates: showCoordinates,
-      viewOnly,
+      viewOnly: premoveActive ? false : viewOnly,
       highlight: { lastMove: true, check: true },
       animation: { enabled: animationDuration >= 70, duration: animationDuration },
       draggable: { enabled: true, distance: 3, showGhost: true, autoDistance: true },
       selectable: { enabled: true },
-      premovable: { enabled: allowPremove },
+      premovable: { enabled: premoveActive || allowPremove },
       drawable: {
         enabled: true,
         visible: true,
@@ -278,16 +375,14 @@ export function Board(props: BoardProps): React.JSX.Element {
         },
       },
       movable: {
-        free: false,
-        color: viewOnly ? undefined : turn ? cgColor(turn) : undefined,
-        dests: new Map(),
-        showDests: !viewOnly && showMoveHints,
+        ...buildMovableConfig(movableConfigRef.current),
         events: {
           after: (from, to) => {
+            const beforeFen = fenRef.current;
             // Clear immediately so a rejected move snaps back.
             api.set({ movable: { dests: new Map() } });
             try {
-              const c = new Chess(fenRef.current);
+              const c = new Chess(beforeFen);
               const p = c.get(from as Square);
               const isPromo =
                 p?.type === 'p' &&
@@ -300,6 +395,15 @@ export function Board(props: BoardProps): React.JSX.Element {
               /* ignore */
             }
             moveCb.current?.(from, to);
+            requestAnimationFrame(() => {
+              if (apiRef.current !== api) return;
+              if (fenRef.current === beforeFen) {
+                api.set({
+                  fen: fenRef.current,
+                  movable: buildMovableConfig(movableConfigRef.current),
+                });
+              }
+            });
           },
         },
       },
@@ -323,11 +427,14 @@ export function Board(props: BoardProps): React.JSX.Element {
     apiRef.current?.set({
       fen,
       orientation: cgColor(orientation),
-      turnColor: cgColor(turn ?? orientation),
+      turnColor: effectiveTurnColor,
     });
-  }, [fen, orientation, turn]);
+  }, [fen, orientation, effectiveTurnColor]);
 
   useEffect(() => {
+    if (pendingPromoRef.current && viewOnly) {
+      apiRef.current?.set({ fen: fenRef.current });
+    }
     setPendingPromo(null);
   }, [fen, viewOnly]);
 
@@ -348,34 +455,37 @@ export function Board(props: BoardProps): React.JSX.Element {
 
   useEffect(() => {
     apiRef.current?.set({
-      premovable: { enabled: allowPremove },
+      premovable: { enabled: premoveActive || allowPremove },
     });
-  }, [allowPremove]);
+  }, [premoveActive, allowPremove]);
 
   useEffect(() => {
     apiRef.current?.set({
-      movable: {
-        free: false,
-        color: viewOnly ? undefined : turn ? cgColor(turn) : undefined,
-        dests: viewOnly ? new Map() : toDests(dests),
-        showDests: !viewOnly && showMoveHints,
-      },
-      viewOnly,
+      movable: buildMovableConfig({
+        viewOnly,
+        turn,
+        dests,
+        showMoveHints,
+        allowPremove,
+        myColor,
+      }),
+      viewOnly: premoveActive ? false : viewOnly,
     });
-  }, [dests, turn, viewOnly, showMoveHints]);
+  }, [dests, turn, viewOnly, showMoveHints, allowPremove, myColor, premoveActive]);
+
+  useEffect(() => {
+    if (premoveActive && myColor && turn === myColor) {
+      apiRef.current?.playPremove();
+    }
+  }, [premoveActive, myColor, turn, fen, dests]);
 
   const cancelPromo = useCallback(() => {
     setPendingPromo(null);
     apiRef.current?.set({
-      fen,
-      movable: {
-        free: false,
-        color: viewOnly ? undefined : turn ? cgColor(turn) : undefined,
-        dests: viewOnly ? new Map() : toDests(dests),
-        showDests: !viewOnly && showMoveHints,
-      },
+      fen: fenRef.current,
+      movable: buildMovableConfig(movableConfigRef.current),
     });
-  }, [fen, viewOnly, turn, dests, showMoveHints]);
+  }, []);
 
   useEffect(() => {
     if (!pendingPromo) return;
@@ -424,8 +534,17 @@ export function Board(props: BoardProps): React.JSX.Element {
             pieceSet={pieceSet}
             onSelect={(role) => {
               const promo = pendingPromo;
+              const beforeFen = fenRef.current;
               setPendingPromo(null);
               moveCb.current?.(promo.from, promo.to, role);
+              requestAnimationFrame(() => {
+                if (fenRef.current === beforeFen) {
+                  apiRef.current?.set({
+                    fen: fenRef.current,
+                    movable: buildMovableConfig(movableConfigRef.current),
+                  });
+                }
+              });
             }}
             onCancel={cancelPromo}
           />

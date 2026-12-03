@@ -74,21 +74,19 @@ export function MetaPage(): React.JSX.Element {
           aiLosses++;
         }
       } else if (g.mode === 'p2p') {
-        const isWhite = g.white === me;
-        const isBlack = g.black === me;
-        if (g.won !== undefined || isWhite || isBlack) {
-          if (g.result === '1/2-1/2') {
+        if (g.result === '1/2-1/2') {
+          if (typeof g.won === 'boolean' || g.white === me || g.black === me) {
             p2pDraws++;
-          } else if (g.won !== undefined) {
-            if (g.won) p2pWins++;
-            else p2pLosses++;
-          } else if (isWhite) {
-            if (g.result === '1-0') p2pWins++;
-            else if (g.result === '0-1') p2pLosses++;
-          } else if (isBlack) {
-            if (g.result === '0-1') p2pWins++;
-            else if (g.result === '1-0') p2pLosses++;
           }
+        } else if (typeof g.won === 'boolean') {
+          if (g.won) p2pWins++;
+          else p2pLosses++;
+        } else if (g.white === me) {
+          if (g.result === '1-0') p2pWins++;
+          else if (g.result === '0-1') p2pLosses++;
+        } else if (g.black === me) {
+          if (g.result === '0-1') p2pWins++;
+          else if (g.result === '1-0') p2pLosses++;
         }
       } else if (g.mode === 'local') {
         localGames++;

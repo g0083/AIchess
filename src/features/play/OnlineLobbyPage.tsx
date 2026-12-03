@@ -58,10 +58,13 @@ export function OnlineLobbyPage(): React.JSX.Element {
 
   const origin = getPublicOrigin();
 
-  const host = () =>
-    nav(`/play/online/host?room=${encodeURIComponent(room)}&side=${encodeURIComponent(hostSide)}`, {
-      state: { room, whiteName: playerName(name), clockPresetId, hostSide },
+  const host = () => {
+    const resolvedSide: 'w' | 'b' =
+      hostSide === 'random' ? (Math.random() < 0.5 ? 'w' : 'b') : hostSide;
+    nav(`/play/online/host?room=${encodeURIComponent(room)}&side=${encodeURIComponent(resolvedSide)}`, {
+      state: { room, whiteName: playerName(name), clockPresetId, hostSide: resolvedSide },
     });
+  };
 
   const join = (code: string) =>
     nav(`/play/online/join?room=${encodeURIComponent(code)}`, {

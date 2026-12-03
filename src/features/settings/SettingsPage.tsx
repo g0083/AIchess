@@ -14,6 +14,16 @@ import {
   type NotationLang,
   type Settings,
 } from '../../store/settings';
+import {
+  LEVELS,
+  PERSONALITIES,
+  type AiConfig,
+  type EngineVariant,
+  type HintLevel,
+  type LevelId,
+  type PersonalityId,
+  type SideChoice,
+} from '../../ai/profile';
 import { useProgress } from '../../store/progress';
 import { useArchive, type ArchivedGame } from '../../store/archive';
 import { getPublicOrigin, setPublicOriginOverride, getPublicOriginOverride } from '../../config/site';
@@ -28,11 +38,22 @@ interface BackupPayload {
   games?: ArchivedGame[];
 }
 
+const VALID_LEVELS = new Set<LevelId>([...LEVELS.map((l) => l.id), 'custom']);
+const VALID_PERSONALITIES = new Set<PersonalityId>(PERSONALITIES.map((p) => p.id));
+const VALID_SIDES = new Set<SideChoice>(['white', 'black', 'random']);
+const VALID_ENGINES = new Set<EngineVariant>(['lite', 'full']);
+const VALID_HINT_LEVELS = new Set<HintLevel>([0, 1, 2, 3]);
+const VALID_BUDGET_TYPES = new Set<AiConfig['custom']['budgetType']>(['depth', 'time', 'nodes']);
+
 function isPlainRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
-function extractSettingsSnapshot(state: Settings): Settings {
+function finiteNumber(v: unknown): number | null {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
+function extractSettingsSnapshot(state: Settings): Omit<Settings, 'fullEngineReady'> {
   return {
     theme: state.theme,
     pieceSet: state.pieceSet,
@@ -49,8 +70,77 @@ function extractSettingsSnapshot(state: Settings): Settings {
     displayName: state.displayName,
     clockPresetId: state.clockPresetId,
     ai: state.ai,
-    fullEngineReady: state.fullEngineReady,
   };
+}
+
+function sanitizeAiConfig(rawAi: Record<string, unknown>, base: AiConfig): AiConfig {
+  const next: AiConfig = {
+    level: base.level,
+    custom: { ...base.custom },
+    personality: base.personality,
+    side: base.side,
+    engine: base.engine,
+    hintLevel: base.hintLevel,
+    blunderDetection: base.blunderDetection,
+    clockStopsOnEngine: base.clockStopsOnEngine,
+  };
+
+  if (typeof rawAi.level === 'string' && VALID_LEVELS.has(rawAi.level as LevelId)) {
+    next.level = rawAi.level as LevelId;
+  }
+  if (
+    typeof rawAi.personality === 'string' &&
+    VALID_PERSONALITIES.has(rawAi.personality as PersonalityId)
+  ) {
+    next.personality = rawAi.personality as PersonalityId;
+  }
+  if (typeof rawAi.side === 'string' && VALID_SIDES.has(rawAi.side as SideChoice)) {
+    next.side = rawAi.side as SideChoice;
+  }
+  if (typeof rawAi.engine === 'string' && VALID_ENGINES.has(rawAi.engine as EngineVariant)) {
+    next.engine = rawAi.engine as EngineVariant;
+  }
+  if (typeof rawAi.hintLevel === 'number' && VALID_HINT_LEVELS.has(rawAi.hintLevel as HintLevel)) {
+    next.hintLevel = rawAi.hintLevel as HintLevel;
+  }
+  if (typeof rawAi.blunderDetection === 'boolean') {
+    next.blunderDetection = rawAi.blunderDetection;
+  }
+  if (typeof rawAi.clockStopsOnEngine === 'boolean') {
+    next.clockStopsOnEngine = rawAi.clockStopsOnEngine;
+  }
+
+  if (isPlainRecord(rawAi.custom)) {
+    const rawCustom = rawAi.custom;
+    if (
+      typeof rawCustom.budgetType === 'string' &&
+      VALID_BUDGET_TYPES.has(rawCustom.budgetType as AiConfig['custom']['budgetType'])
+    ) {
+      next.custom.budgetType = rawCustom.budgetType as AiConfig['custom']['budgetType'];
+    }
+    const budgetValue = finiteNumber(rawCustom.budgetValue);
+    if (budgetValue !== null) {
+      next.custom.budgetValue = Math.max(1, Math.min(1_000_000, Math.round(budgetValue)));
+    }
+    const multiPv = finiteNumber(rawCustom.multiPv);
+    if (multiPv !== null) {
+      next.custom.multiPv = Math.max(1, Math.min(10, Math.round(multiPv)));
+    }
+    const blendChance = finiteNumber(rawCustom.blendChance);
+    if (blendChance !== null) {
+      next.custom.blendChance = Math.max(0, Math.min(1, blendChance));
+    }
+    const blendWindow = finiteNumber(rawCustom.blendWindow);
+    if (blendWindow !== null) {
+      next.custom.blendWindow = Math.max(0, Math.min(500, Math.round(blendWindow)));
+    }
+    const temperature = finiteNumber(rawCustom.temperature);
+    if (temperature !== null) {
+      next.custom.temperature = Math.max(0, Math.min(500, Math.round(temperature)));
+    }
+  }
+
+  return next;
 }
 
 function sanitizeSettingsPatch(raw: Record<string, unknown>): Partial<Settings> {
@@ -77,9 +167,8 @@ function sanitizeSettingsPatch(raw: Record<string, unknown>): Partial<Settings> 
   if (typeof raw.clockPresetId === 'string' && raw.clockPresetId.trim()) {
     out.clockPresetId = raw.clockPresetId;
   }
-  if (typeof raw.fullEngineReady === 'boolean') out.fullEngineReady = raw.fullEngineReady;
-  if (isPlainRecord(raw.ai) && typeof raw.ai.level === 'string') {
-    out.ai = { ...useSettings.getState().ai, ...(raw.ai as Partial<Settings['ai']>) };
+  if (isPlainRecord(raw.ai)) {
+    out.ai = sanitizeAiConfig(raw.ai, useSettings.getState().ai);
   }
   return out;
 }
@@ -186,7 +275,7 @@ export function SettingsPage(): React.JSX.Element {
     document.body.appendChild(a);
     a.click();
     a.remove();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
     toast.ok('バックアップを書き出しました');
   };
 
@@ -504,7 +593,7 @@ export function SettingsPage(): React.JSX.Element {
               className="btn btn--danger"
               onClick={async () => {
                 s.reset();
-                clearArchive();
+                await clearArchive();
                 await resetProgress();
                 setPublicOriginOverride('');
                 setOrigin('');
@@ -539,30 +628,75 @@ function FullEngineDialog({
   const [busy, setBusy] = useState(false);
   const abort = useRef<AbortController | null>(null);
 
+  useEffect(() => {
+    if (!open) {
+      abort.current?.abort();
+    }
+  }, [open]);
+
+  useEffect(() => () => abort.current?.abort(), []);
+
+  const handleClose = () => {
+    abort.current?.abort();
+    onClose();
+  };
+
   const download = async () => {
     setBusy(true);
     setPct(0);
     const ctrl = new AbortController();
     abort.current = ctrl;
     try {
-      const jsRes = await fetch(engineUrl('full', 'js'), { signal: ctrl.signal });
-      if (!jsRes.ok) throw new Error(`HTTP ${jsRes.status}`);
-      await jsRes.arrayBuffer();
+      const jsUrl = engineUrl('full', 'js');
+      const wasmUrl = engineUrl('full', 'wasm');
 
-      const res = await fetch(engineUrl('full', 'wasm'), { signal: ctrl.signal });
+      const jsRes = await fetch(jsUrl, { signal: ctrl.signal });
+      if (!jsRes.ok) throw new Error(`HTTP ${jsRes.status}`);
+      const jsBuf = await jsRes.arrayBuffer();
+
+      const res = await fetch(wasmUrl, { signal: ctrl.signal });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const total = Number(res.headers.get('content-length') ?? 0);
       const reader = res.body?.getReader();
       if (!reader) throw new Error('ダウンロードできません');
+      const chunks: Uint8Array[] = [];
       let received = 0;
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
         if (value) {
+          chunks.push(value);
           received += value.length;
           setPct(total ? Math.round((received / total) * 100) : -1);
         }
       }
+
+      if (typeof caches !== 'undefined') {
+        const wasmBytes = new Uint8Array(received);
+        let offset = 0;
+        for (const chunk of chunks) {
+          wasmBytes.set(chunk, offset);
+          offset += chunk.length;
+        }
+        const cache = await caches.open('chess-engines');
+        await cache.put(
+          jsUrl,
+          new Response(jsBuf, {
+            headers: {
+              'Content-Type': jsRes.headers.get('content-type') || 'application/javascript',
+            },
+          }),
+        );
+        await cache.put(
+          wasmUrl,
+          new Response(wasmBytes, {
+            headers: {
+              'Content-Type': res.headers.get('content-type') || 'application/wasm',
+            },
+          }),
+        );
+      }
+
       onReady();
       toast.ok('フル版を追加しました');
     } catch (e) {
@@ -575,7 +709,7 @@ function FullEngineDialog({
   };
 
   return (
-    <Dialog open={open} title="フル版エンジン" onClose={onClose}>
+    <Dialog open={open} title="フル版エンジン" onClose={handleClose}>
       <p>
         フル版は約99MBあります。ダウンロードには時間がかかり、携帯のデータ量を消費します。
         軽量版だけでもすべての学習モードとAI対戦が利用できます。

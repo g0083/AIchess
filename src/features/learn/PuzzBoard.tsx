@@ -76,8 +76,10 @@ export function PuzzBoard({
     }
   }, [currentFen]);
 
+  const boardLocked = verdict === 'correct' || verdict === 'wrong' || replaying;
+
   const dests = useMemo(() => {
-    if (verdict === 'correct' || replaying) return {};
+    if (boardLocked) return {};
     try {
       const c = new Chess(currentFen);
       const out: Record<string, string[]> = {};
@@ -86,7 +88,7 @@ export function PuzzBoard({
     } catch {
       return {};
     }
-  }, [currentFen, verdict, replaying]);
+  }, [currentFen, boardLocked]);
 
   if (!puzzle) {
     return <div className="empty">問題がありません。</div>;
@@ -130,7 +132,7 @@ export function PuzzBoard({
     setWrongReason('');
     setReplaying(false);
     setSolved((s) => ({ ...s, [puzzle.id]: true }));
-    recordPuzzle(puzzle.id, true, elapsed, puzzle.rating);
+    recordPuzzle(puzzle.id, true, elapsed, puzzle.rating, puzzle.solution.length > 1);
     rateCard(puzzle.id, elapsed < 10_000 ? 'easy' : 'good');
   };
 
@@ -153,7 +155,7 @@ export function PuzzBoard({
             {index + 1} / {puzzles.length}
           </span>
         </div>
-        {verdict === 'wrong' ? (
+        {verdict !== 'correct' && (verdict === 'wrong' || Boolean(wrongReason)) ? (
           <div className="coach-card" style={{ marginTop: 'var(--sp-2)', borderColor: 'var(--danger)' }}>
             <div className="coach-card__title" style={{ color: 'var(--danger)' }}>
               不正解です
@@ -174,13 +176,13 @@ export function PuzzBoard({
       <div className="board-col" style={{ justifyContent: 'center' }}>
         <Board
           fen={currentFen}
-          turn={verdict === 'correct' || replaying ? null : turn}
+          turn={boardLocked ? null : turn}
           orientation={orientation}
           dests={dests}
           lastMove={lastMove}
-          viewOnly={verdict === 'correct' || replaying}
+          viewOnly={boardLocked}
           onMove={(from, to, promo) => {
-            if (verdict === 'correct' || replaying) return;
+            if (boardLocked) return;
             const c = new Chess(currentFen);
             const moveCandidates = c.moves({ verbose: true }).filter((m) => m.from === from && m.to === to);
             if (moveCandidates.length === 0) return;
@@ -223,7 +225,7 @@ export function PuzzBoard({
             } else {
               const snapFen = currentFen;
               const reason = explainPuzzleBlunder(currentFen, mv.san, expected);
-              setWrongReason(reason);
+              setWrongReason(reason || '別の手を考えてみましょう。');
               setCurrentFen(c.fen());
               setVerdict('wrong');
               recordPuzzle(puzzle.id, false, elapsed, puzzle.rating);
@@ -233,6 +235,7 @@ export function PuzzBoard({
                 timerRef.current = null;
                 setCurrentFen(snapFen);
                 setLastMove(undefined);
+                setVerdict('idle');
               }, 700);
             }
           }}

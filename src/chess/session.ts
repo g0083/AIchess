@@ -52,10 +52,6 @@ const IDLE_CLOCK: SideClockState = {
   flagged: false,
 };
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
-}
-
 function resolveInitialFen(initialFen?: string, fen?: string): string {
   const raw = initialFen?.trim() || fen?.trim();
   if (!raw) return START;
@@ -79,15 +75,18 @@ export function useSession(opts: SessionOptions) {
   clockRef.current = clockInstance;
   const engineRef = useRef<Engine | null>(null);
   const engineInitRef = useRef<{ variant: EngineVariant; promise: Promise<Engine> } | null>(null);
+  const engineInitGenRef = useRef(0);
+  const unmountedRef = useRef(false);
   const agreedRef = useRef<{ draw?: boolean; resignedBy?: Color; timeoutBy?: Color }>({});
   const busyRef = useRef(false);
   const generationRef = useRef(0);
+  const waitCancelRef = useRef<(() => void) | null>(null);
   const pausedForEngineRef = useRef(false);
 
   const [fen, setFen] = useState(chessRef.current.fen());
   const [moves, setMoves] = useState<GradedMove[]>([]);
   const [cursor, setCursor] = useState(0);
-  const [result, setResult] = useState<ResultInfo>({ over: false });
+  const [result, setResult] = useState<ResultInfo>(() => positionResult(chessRef.current));
   const [evalCp, setEvalCp] = useState<number | null>(null);
   const [engineThinking, setEngineThinking] = useState(false);
   const [candidates, setCandidates] = useState<Candidate[]>([]);
@@ -96,33 +95,66 @@ export function useSession(opts: SessionOptions) {
   const ai = opts.ai ?? null;
   const humanColor = opts.humanColor ?? 'w';
   const locked = opts.locked ?? false;
-  const { onGameEnd } = opts;
+  const onGameEndRef = useRef(opts.onGameEnd);
+  onGameEndRef.current = opts.onGameEnd;
+  const engineVariantRef = useRef<EngineVariant>(ai?.engine ?? 'lite');
+  engineVariantRef.current = ai?.engine ?? 'lite';
+
+  const bumpGeneration = useCallback(() => {
+    generationRef.current += 1;
+    const cancel = waitCancelRef.current;
+    waitCancelRef.current = null;
+    cancel?.();
+  }, []);
 
   useEffect(() => {
     const c = clockInstance;
     if (!c) return;
     return c.subscribe(
-      () => setClockTick((n) => n + 1),
+      () => {
+        if (pausedForEngineRef.current && c.runningSide() !== null) {
+          c.pause();
+        }
+        setClockTick((n) => n + 1);
+      },
       (side) => {
         agreedRef.current = { timeoutBy: side };
         const r = positionResult(chessRef.current, agreedRef.current);
         setResult(r);
-        onGameEnd?.(r, movesRef.current);
+        onGameEndRef.current?.(r, movesRef.current);
       },
     );
-  }, [clockInstance, onGameEnd]);
+  }, [clockInstance]);
+
+  // Ensure clock stays paused during AI turn even if clock.start() ran after playEngineMove began.
+  useEffect(() => {
+    if (
+      ai?.clockStopsOnEngine &&
+      engineThinking &&
+      !result.over &&
+      clockInstance &&
+      clockInstance.runningSide() !== null
+    ) {
+      clockInstance.pause();
+      pausedForEngineRef.current = true;
+    }
+  }, [ai?.clockStopsOnEngine, clockInstance, engineThinking, result.over]);
 
   const movesRef = useRef<GradedMove[]>([]);
   movesRef.current = moves;
 
-  useEffect(
-    () => () => {
-      generationRef.current += 1;
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      engineInitGenRef.current += 1;
+      bumpGeneration();
+      engineInitRef.current = null;
       engineRef.current?.quit();
+      engineRef.current = null;
       clockRef.current?.dispose();
-    },
-    [],
-  );
+    };
+  }, [bumpGeneration]);
 
   const turn = chessRef.current.turn();
   const live = cursor === moves.length;
@@ -169,6 +201,8 @@ export function useSession(opts: SessionOptions) {
       const mv = c.move({ from, to, promotion: legal.promotion });
       if (!mv) return false;
 
+      bumpGeneration();
+
       const rec = toMoveRecord(mv, movesRef.current.length + 1, c.fen());
       movesRef.current = [...movesRef.current, rec];
       setMoves(movesRef.current);
@@ -184,11 +218,11 @@ export function useSession(opts: SessionOptions) {
       setResult(r);
       if (r.over) {
         clockRef.current?.stop();
-        onGameEnd?.(r, movesRef.current);
+        onGameEndRef.current?.(r, movesRef.current);
       }
       return true;
     },
-    [locked, onGameEnd],
+    [bumpGeneration, locked],
   );
 
   const play = useCallback(
@@ -206,7 +240,7 @@ export function useSession(opts: SessionOptions) {
 
   const undo = useCallback(() => {
     if (movesRef.current.length === 0) return;
-    generationRef.current += 1;
+    bumpGeneration();
     engineRef.current?.stop();
     chessRef.current.undo();
     movesRef.current = movesRef.current.slice(0, -1);
@@ -227,12 +261,12 @@ export function useSession(opts: SessionOptions) {
       }
       setClockTick((n) => n + 1);
     }
-  }, []);
+  }, [bumpGeneration]);
 
   /** AI-aware takeback: undo 2 plies on the human's turn, or stop and undo 1 ply on the AI's turn. */
   const takeback = useCallback(() => {
     if (movesRef.current.length === 0) return;
-    generationRef.current += 1;
+    bumpGeneration();
     engineRef.current?.stop();
     const isHumanTurn = chessRef.current.turn() === humanColor;
     const plies = ai ? (isHumanTurn ? Math.min(2, movesRef.current.length) : 1) : 1;
@@ -257,11 +291,11 @@ export function useSession(opts: SessionOptions) {
       }
       setClockTick((n) => n + 1);
     }
-  }, [ai, humanColor]);
+  }, [ai, bumpGeneration, humanColor]);
 
   const reset = useCallback(
     (newFen?: string) => {
-      generationRef.current += 1;
+      bumpGeneration();
       engineRef.current?.stop();
       pausedForEngineRef.current = false;
       const targetFen = newFen?.trim() ? resolveInitialFen(newFen) : initialFenRef.current;
@@ -272,7 +306,7 @@ export function useSession(opts: SessionOptions) {
       setMoves([]);
       setCursor(0);
       setFen(chessRef.current.fen());
-      setResult({ over: false });
+      setResult(positionResult(chessRef.current));
       setEvalCp(null);
       setCandidates([]);
       if (opts.clock) {
@@ -282,21 +316,21 @@ export function useSession(opts: SessionOptions) {
         setClockInstance(newClock);
       }
     },
-    [opts.clock],
+    [bumpGeneration, opts.clock],
   );
 
   const endByAgreement = useCallback(
     (patch: { draw?: boolean; resignedBy?: Color; timeoutBy?: Color }) => {
-      generationRef.current += 1;
+      bumpGeneration();
       engineRef.current?.stop();
       pausedForEngineRef.current = false;
       agreedRef.current = patch;
       const r = positionResult(chessRef.current, patch);
       setResult(r);
       clockRef.current?.stop();
-      onGameEnd?.(r, movesRef.current);
+      onGameEndRef.current?.(r, movesRef.current);
     },
-    [onGameEnd],
+    [bumpGeneration],
   );
 
   const resign = useCallback(
@@ -330,10 +364,19 @@ export function useSession(opts: SessionOptions) {
       engineRef.current.quit();
       engineRef.current = null;
     }
+    const initGen = ++engineInitGenRef.current;
     const e = new Engine();
     const promise = e
       .init(desiredVariant)
       .then(() => {
+        if (
+          unmountedRef.current ||
+          initGen !== engineInitGenRef.current ||
+          engineVariantRef.current !== desiredVariant
+        ) {
+          e.quit();
+          throw new Error('エンジンが終了しました');
+        }
         e.setOption('UCI_ShowWDL', 'false');
         engineRef.current = e;
         return e;
@@ -351,23 +394,27 @@ export function useSession(opts: SessionOptions) {
   const analyse = useCallback(
     async (depth = 12) => {
       const gen = generationRef.current;
-      const e = await ensureEngine();
-      if (gen !== generationRef.current) return [];
-      const c = chessRef.current;
-      const { infos } = await e.go({
-        fen: c.fen(),
-        multiPv: Math.max(1, Math.min(3, legalUci.length)),
-        budgetType: 'depth',
-        budgetValue: depth,
-        sideToMove: c.turn(),
-      });
-      if (gen !== generationRef.current) return [];
-      const cands = buildCandidates(infos, c.fen(), c.turn(), new Set(legalUci));
-      if (cands.length > 0) {
-        setEvalCp(cands[0].evalCp);
-        setCandidates(cands);
+      try {
+        const e = await ensureEngine();
+        if (gen !== generationRef.current || unmountedRef.current) return [];
+        const c = chessRef.current;
+        const { infos } = await e.go({
+          fen: c.fen(),
+          multiPv: Math.max(1, Math.min(3, legalUci.length)),
+          budgetType: 'depth',
+          budgetValue: depth,
+          sideToMove: c.turn(),
+        });
+        if (gen !== generationRef.current || unmountedRef.current) return [];
+        const cands = buildCandidates(infos, c.fen(), c.turn(), new Set(legalUci));
+        if (cands.length > 0) {
+          setEvalCp(cands[0].evalCp);
+          setCandidates(cands);
+        }
+        return cands;
+      } catch {
+        return [];
       }
-      return cands;
     },
     [ensureEngine, legalUci],
   );
@@ -381,15 +428,17 @@ export function useSession(opts: SessionOptions) {
     busyRef.current = true;
     setEngineThinking(true);
     let pausedClock = false;
-    if (ai.clockStopsOnEngine && clockRef.current?.runningSide() !== null) {
-      clockRef.current?.pause();
+    if (ai.clockStopsOnEngine && clockRef.current) {
+      if (clockRef.current.runningSide() !== null) {
+        clockRef.current.pause();
+      }
       pausedClock = true;
       pausedForEngineRef.current = true;
     }
     try {
       const spec = effectiveSpec(ai);
       const e = await ensureEngine();
-      if (gen !== generationRef.current) return;
+      if (gen !== generationRef.current || unmountedRef.current) return;
       const t0 = performance.now();
       const { bestmove, infos } = await e.go({
         fen: c.fen(),
@@ -402,7 +451,7 @@ export function useSession(opts: SessionOptions) {
           if (gen === generationRef.current) setEvalCp(i.evalCp);
         },
       });
-      if (gen !== generationRef.current) return;
+      if (gen !== generationRef.current || unmountedRef.current) return;
 
       const cands = buildCandidates(infos, c.fen(), c.turn(), new Set(legalUci));
       let uci = bestmove;
@@ -416,19 +465,50 @@ export function useSession(opts: SessionOptions) {
       }
       if (!uci || uci === '(none)') return;
 
-      // Keep the opponent feeling human rather than instantaneous.
+      // Keep the opponent feeling human rather than instantaneous, while remaining interruptible.
       const wait = Math.max(0, minimumThinkMs(ai) - (performance.now() - t0));
-      if (wait > 0) await sleep(wait);
-      if (gen !== generationRef.current) return;
+      if (wait > 0 && gen === generationRef.current) {
+        await new Promise<void>((resolve) => {
+          if (gen !== generationRef.current) {
+            resolve();
+            return;
+          }
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            if (waitCancelRef.current === finish) waitCancelRef.current = null;
+            resolve();
+          };
+          const timer = setTimeout(finish, wait);
+          waitCancelRef.current = finish;
+        });
+      }
+      if (gen !== generationRef.current || unmountedRef.current) return;
       if (agreedRef.current.draw || agreedRef.current.resignedBy || agreedRef.current.timeoutBy) return;
 
+      const wasPausedForEngine = pausedForEngineRef.current;
       pausedClock = false;
       pausedForEngineRef.current = false;
-      applyMove(
+      const moved = applyMove(
         uci.slice(0, 2),
         uci.slice(2, 4),
         uci.length > 4 ? uci.slice(4, 5) : undefined,
       );
+      if (
+        moved &&
+        wasPausedForEngine &&
+        !chessRef.current.isGameOver() &&
+        !agreedRef.current.draw &&
+        !agreedRef.current.resignedBy &&
+        !agreedRef.current.timeoutBy
+      ) {
+        clockRef.current?.resume(chessRef.current.turn());
+        setClockTick((n) => n + 1);
+      }
+    } catch {
+      /* engine init/search cancelled or failed */
     } finally {
       if (pausedClock && pausedForEngineRef.current) {
         pausedForEngineRef.current = false;
@@ -449,10 +529,10 @@ export function useSession(opts: SessionOptions) {
 
   // Drive the AI whenever it is its turn.
   useEffect(() => {
-    if (!ai || locked || result.over) return;
+    if (!ai || locked || result.over || engineThinking) return;
     if (chessRef.current.turn() === humanColor) return;
     void playEngineMove();
-  }, [ai, fen, humanColor, locked, playEngineMove, result.over]);
+  }, [ai, engineThinking, fen, humanColor, locked, playEngineMove, result.over]);
 
   const readClock = useCallback(
     (c: Color): SideClockState => {
@@ -505,8 +585,11 @@ export function useSession(opts: SessionOptions) {
     readClock,
     refreshClock,
     dispose: () => {
-      generationRef.current += 1;
+      engineInitGenRef.current += 1;
+      bumpGeneration();
+      engineInitRef.current = null;
       engineRef.current?.quit();
+      engineRef.current = null;
       clockRef.current?.dispose();
     },
   };

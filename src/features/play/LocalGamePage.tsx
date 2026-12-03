@@ -1,7 +1,7 @@
 /**
  * Pass-and-play game screen.
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { GameView } from '../../components/GameView';
 import { MoveList } from '../../components/MoveList';
@@ -39,10 +39,13 @@ export function LocalGamePage(): React.JSX.Element {
   const addGame = useProgress((s) => s.addGame);
 
   const [orientation, setOrientation] = useState<Color>('w');
+  const orientationRef = useRef(orientation);
+  orientationRef.current = orientation;
   const [finished, setFinished] = useState(false);
   const [saved, setSaved] = useState(false);
   const [confirmAction, setConfirmAction] = useState<ConfirmAction>(null);
   const [clockPaused, setClockPaused] = useState(false);
+  const [flipping, setFlipping] = useState(false);
 
   const session = useSession({
     clock: dualClock ? clockCfg : undefined,
@@ -68,11 +71,23 @@ export function LocalGamePage(): React.JSX.Element {
   }, [session.ply, clockPaused, session.clock]);
 
   useEffect(() => {
-    if (!autoFlip || tabletop || session.result.over) return;
+    if (!autoFlip || tabletop || session.result.over) {
+      setFlipping(false);
+      return;
+    }
+    if (orientationRef.current === session.turn) {
+      setFlipping(false);
+      return;
+    }
+    setFlipping(true);
     const timer = window.setTimeout(() => {
       setOrientation(session.turn);
+      setFlipping(false);
     }, 350);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      setFlipping(false);
+    };
   }, [autoFlip, tabletop, session.turn, session.result.over]);
 
   useEffect(() => {
@@ -121,6 +136,7 @@ export function LocalGamePage(): React.JSX.Element {
       youAre={null}
       showClocks={dualClock}
       allowHint={false}
+      locked={clockPaused || flipping}
       white={{ name: whiteName, sub: '先手', tint: 'w' }}
       black={{ name: blackName, sub: '後手', tint: 'b' }}
       panel={
@@ -253,6 +269,8 @@ export function LocalGamePage(): React.JSX.Element {
                 setFinished(false);
                 setSaved(false);
                 setClockPaused(false);
+                setFlipping(false);
+                setOrientation('w');
                 session.reset();
               }}
             >

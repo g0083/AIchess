@@ -1,14 +1,17 @@
 /**
  * Pass-and-play setup: one device, two players.
  */
+import { useId, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { CLOCK_PRESETS } from '../../chess/clock';
 import { useSettings, playerName, sanitizeName } from '../../store/settings';
 import { Field, Icon, ICONS, Switch } from '../../components/ui';
-import { useState } from 'react';
 
 export function LocalSetupPage(): React.JSX.Element {
   const nav = useNavigate();
+  const whiteId = useId();
+  const blackId = useId();
+  const clockId = useId();
   const name = useSettings((s) => s.displayName);
   const clockPresetId = useSettings((s) => s.clockPresetId);
   const set = useSettings((s) => s.set);
@@ -33,24 +36,27 @@ export function LocalSetupPage(): React.JSX.Element {
           設定
         </h2>
 
-        <Field label="白の呼称" hint="盤面と棋譜に表示されます。">
+        <Field label="白の呼称" hint="盤面と棋譜に表示されます。" htmlFor={whiteId}>
           <input
+            id={whiteId}
             className="input"
             value={whiteName}
             maxLength={24}
-            onChange={(e) => setWhiteName(sanitizeName(e.target.value))}
+            onChange={(e) => setWhiteName(e.target.value)}
           />
         </Field>
-        <Field label="黒の呼称">
+        <Field label="黒の呼称" htmlFor={blackId}>
           <input
+            id={blackId}
             className="input"
             value={blackName}
             maxLength={24}
-            onChange={(e) => setBlackName(sanitizeName(e.target.value))}
+            onChange={(e) => setBlackName(e.target.value)}
           />
         </Field>
-        <Field label="持ち時間">
+        <Field label="持ち時間" htmlFor={clockId}>
           <select
+            id={clockId}
             className="select"
             value={clockPresetId}
             onChange={(e) => set('clockPresetId', e.target.value)}
@@ -81,12 +87,13 @@ export function LocalSetupPage(): React.JSX.Element {
 
       <div className="sticky-actions">
         <button
+          type="button"
           className="btn btn--primary btn--lg btn--block"
           onClick={() =>
             nav('/play/local/game', {
               state: {
-                whiteName: whiteName || '白',
-                blackName: blackName || '黒',
+                whiteName: sanitizeName(whiteName) || '白',
+                blackName: sanitizeName(blackName) || '黒',
                 dualClock,
                 tabletop,
               },
