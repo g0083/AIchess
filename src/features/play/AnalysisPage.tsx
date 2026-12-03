@@ -2,13 +2,14 @@
  * Analysis board: load a FEN or a PGN, then study the position.
  * The engine runs continuously and the evaluation updates live.
  */
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation, useSearchParams } from 'react-router-dom';
 import { Chess } from 'chess.js';
 import { Board } from '../../components/Board';
 import { MoveList, PlyNav } from '../../components/MoveList';
 import { Field, Icon, ICONS } from '../../components/ui';
 import { useSettings } from '../../store/settings';
+import { buildPgn } from '../../store/archive';
 import { Engine, evalLabelJa, evalToRatio, latestByPv } from '../../ai/stockfish';
 import { useToast } from '../../components/Toast';
 import type { GradedMove } from '../../chess/session';
@@ -16,11 +17,194 @@ import type { Color } from '../../chess/rules';
 
 const START = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 
+interface ParsedPgn {
+  startFen: string;
+  moves: GradedMove[];
+}
+
+function parsePgn(raw: string): ParsedPgn | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const c = new Chess();
+  try {
+    c.loadPgn(trimmed);
+  } catch {
+    return null;
+  }
+  const hist = c.history({ verbose: true });
+  const pgnFen = c.getHeaders()['FEN'];
+  const baseFen = pgnFen || START;
+  if (hist.length === 0 && !pgnFen) return null;
+
+  let replay: Chess;
+  try {
+    replay = new Chess(baseFen);
+  } catch {
+    return null;
+  }
+
+  const loadedMoves: GradedMove[] = [];
+  for (let i = 0; i < hist.length; i++) {
+    const m = hist[i];
+    replay.move({ from: m.from, to: m.to, promotion: m.promotion });
+    loadedMoves.push({
+      ply: i + 1,
+      san: m.san,
+      from: m.from as never,
+      to: m.to as never,
+      piece: m.piece,
+      captured: m.captured,
+      color: m.color,
+      promotion: m.promotion,
+      fen: replay.fen(),
+      castle: m.flags.includes('k') || m.flags.includes('q'),
+      enPassant: m.flags.includes('e'),
+    });
+  }
+  return { startFen: baseFen, moves: loadedMoves };
+}
+
+function EvalGraph({
+  totalPlies,
+  cursor,
+  evalHistory,
+  onSelect,
+}: {
+  totalPlies: number;
+  cursor: number;
+  evalHistory: Record<number, number>;
+  onSelect: (ply: number) => void;
+}): React.JSX.Element {
+  const width = 280;
+  const height = 72;
+  const padX = 8;
+  const padY = 8;
+  const innerW = width - padX * 2;
+  const innerH = height - padY * 2;
+  const midY = padY + innerH / 2;
+
+  const xOf = (ply: number) =>
+    totalPlies <= 0 ? padX : padX + (ply / totalPlies) * innerW;
+  const yOf = (cp: number) => padY + (1 - evalToRatio(cp)) * innerH;
+
+  const points: { ply: number; cp: number; x: number; y: number }[] = [];
+  for (let ply = 0; ply <= totalPlies; ply++) {
+    const cp = evalHistory[ply];
+    if (typeof cp === 'number') {
+      points.push({ ply, cp, x: xOf(ply), y: yOf(cp) });
+    }
+  }
+
+  const polylinePoints = points.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+  const cursorX = xOf(Math.min(cursor, totalPlies));
+  const stepW = totalPlies > 0 ? innerW / totalPlies : innerW;
+
+  return (
+    <div style={{ marginTop: 10 }}>
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        width="100%"
+        height={height}
+        role="img"
+        aria-label="評価値推移グラフ"
+        style={{
+          display: 'block',
+          background: 'var(--paper-sunken)',
+          borderRadius: 6,
+          border: '1px solid var(--rule)',
+        }}
+      >
+        <line
+          x1={padX}
+          y1={midY}
+          x2={width - padX}
+          y2={midY}
+          stroke="var(--rule-strong)"
+          strokeWidth={1}
+          strokeDasharray="3 3"
+        />
+        <line
+          x1={cursorX}
+          y1={padY}
+          x2={cursorX}
+          y2={height - padY}
+          stroke="var(--brass)"
+          strokeWidth={1.5}
+          opacity={0.7}
+        />
+        {points.length >= 2 ? (
+          <polyline
+            fill="none"
+            stroke="var(--brass-deep)"
+            strokeWidth={1.8}
+            strokeLinejoin="round"
+            strokeLinecap="round"
+            points={polylinePoints}
+          />
+        ) : null}
+        {points.map((p) => (
+          <circle
+            key={p.ply}
+            cx={p.x}
+            cy={p.y}
+            r={p.ply === cursor ? 3.8 : 2.2}
+            fill={p.ply === cursor ? 'var(--ink)' : 'var(--brass-deep)'}
+          />
+        ))}
+        {Array.from({ length: totalPlies + 1 }, (_, ply) => {
+          const cx = xOf(ply);
+          const x = Math.max(0, cx - stepW / 2);
+          const w = Math.min(width - x, stepW);
+          const cp = evalHistory[ply];
+          const label =
+            ply === 0
+              ? '開始局面'
+              : `${ply}手目`;
+          const scoreText =
+            typeof cp === 'number'
+              ? ` (${cp >= 0 ? '+' : ''}${(cp / 100).toFixed(1)})`
+              : '';
+          return (
+            <rect
+              key={ply}
+              x={x}
+              y={0}
+              width={Math.max(w, 4)}
+              height={height}
+              fill="transparent"
+              style={{ cursor: 'pointer' }}
+              onClick={() => onSelect(ply)}
+            >
+              <title>{`${label}${scoreText}`}</title>
+            </rect>
+          );
+        })}
+      </svg>
+      <div className="dim" style={{ fontSize: '0.72rem', marginTop: 4 }}>
+        評価値推移（クリックで該当手へ移動）
+      </div>
+    </div>
+  );
+}
+
 export function AnalysisPage(): React.JSX.Element {
   const toast = useToast();
+  const location = useLocation();
   const [searchParams] = useSearchParams();
+
+  const statePgn = useMemo(() => {
+    const raw = (location.state as { pgn?: unknown } | null)?.pgn;
+    return typeof raw === 'string' && raw.trim().length > 0 ? raw : undefined;
+  }, [location.state]);
+
+  const initialParsedPgn = useMemo(
+    () => (statePgn ? parsePgn(statePgn) : null),
+    [statePgn],
+  );
+
   const initialFenParam = searchParams.get('fen')?.trim();
   const initialFen = useMemo(() => {
+    if (initialParsedPgn) return initialParsedPgn.startFen;
     if (!initialFenParam) return START;
     try {
       new Chess(initialFenParam);
@@ -28,7 +212,7 @@ export function AnalysisPage(): React.JSX.Element {
     } catch {
       return START;
     }
-  }, [initialFenParam]);
+  }, [initialFenParam, initialParsedPgn]);
 
   const engineVariant = useSettings((s) => s.ai.engine);
   const fullEngineReady = useSettings((s) => s.fullEngineReady);
@@ -36,15 +220,35 @@ export function AnalysisPage(): React.JSX.Element {
 
   const [orientation, setOrientation] = useState<Color>('w');
   const [fenInput, setFenInput] = useState(initialFen);
-  const [pgnInput, setPgnInput] = useState('');
+  const [pgnInput, setPgnInput] = useState(initialParsedPgn && statePgn ? statePgn : '');
   const [startFen, setStartFen] = useState(initialFen);
-  const [moves, setMoves] = useState<GradedMove[]>([]);
-  const [cursor, setCursor] = useState(0);
+  const [moves, setMoves] = useState<GradedMove[]>(initialParsedPgn?.moves ?? []);
+  const [cursor, setCursor] = useState(initialParsedPgn?.moves.length ?? 0);
   const [evalCp, setEvalCp] = useState<number | null>(null);
+  const [evalHistory, setEvalHistory] = useState<Record<number, number>>({});
   const [busy, setBusy] = useState(false);
 
   const engineRef = useRef<Engine | null>(null);
   const seqRef = useRef(0);
+  const appliedStatePgnRef = useRef<string | undefined>(initialParsedPgn ? statePgn : undefined);
+
+  // Auto-load PGN passed via navigation state (e.g., from archive "検討で開く").
+  useEffect(() => {
+    if (!statePgn || statePgn === appliedStatePgnRef.current) return;
+    const parsed = parsePgn(statePgn);
+    if (!parsed) {
+      toast.error('PGNを読み込めませんでした。');
+      return;
+    }
+    appliedStatePgnRef.current = statePgn;
+    setPgnInput(statePgn);
+    setStartFen(parsed.startFen);
+    setFenInput(parsed.startFen);
+    setMoves(parsed.moves);
+    setCursor(parsed.moves.length);
+    setEvalHistory({});
+    setEvalCp(null);
+  }, [statePgn, toast]);
 
   // Quit and release the worker when unmounting or switching engine variants.
   useEffect(() => {
@@ -53,6 +257,41 @@ export function AnalysisPage(): React.JSX.Element {
       engineRef.current = null;
     };
   }, [variant]);
+
+  // Keyboard shortcuts for ply navigation and board flip.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        setCursor((n) => Math.max(0, n - 1));
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        setCursor((n) => Math.min(moves.length, n + 1));
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        setCursor(0);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        setCursor(moves.length);
+      } else if (e.key === 'f' || e.key === 'F') {
+        e.preventDefault();
+        setOrientation((o) => (o === 'w' ? 'b' : 'w'));
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [moves.length]);
 
   /** Every position from the start up to each move, so the board can scrub. */
   const positions = useMemo(() => {
@@ -74,7 +313,8 @@ export function AnalysisPage(): React.JSX.Element {
     return out;
   }, [startFen, moves]);
 
-  const fen = positions[Math.min(cursor, positions.length - 1)] ?? START;
+  const clampedCursor = Math.min(cursor, positions.length - 1);
+  const fen = positions[clampedCursor] ?? START;
   const turn = useMemo(() => new Chess(fen).turn(), [fen]);
 
   const dests = useMemo(() => {
@@ -91,6 +331,7 @@ export function AnalysisPage(): React.JSX.Element {
 
   useEffect(() => {
     let cancelled = false;
+    const targetPly = clampedCursor;
     (async () => {
       setBusy(true);
       try {
@@ -118,12 +359,20 @@ export function AnalysisPage(): React.JSX.Element {
             // Discard results from a search that has already been superseded.
             if (seq === seqRef.current && i.multipv === 1) {
               setEvalCp(i.evalCp);
+              setEvalHistory((prev) =>
+                prev[targetPly] === i.evalCp ? prev : { ...prev, [targetPly]: i.evalCp },
+              );
             }
           },
         });
         if (!cancelled && seq === seqRef.current) {
           const best = latestByPv(infos)[0];
-          if (best) setEvalCp(best.evalCp);
+          if (best) {
+            setEvalCp(best.evalCp);
+            setEvalHistory((prev) =>
+              prev[targetPly] === best.evalCp ? prev : { ...prev, [targetPly]: best.evalCp },
+            );
+          }
         }
       } catch (err) {
         if (!cancelled) toast.error(`エンジンエラー: ${(err as Error).message}`);
@@ -135,8 +384,7 @@ export function AnalysisPage(): React.JSX.Element {
       cancelled = true;
       engineRef.current?.stop();
     };
-  }, [fen, turn, variant, toast]);
-
+  }, [fen, turn, variant, toast, clampedCursor]);
 
   /** Plays a move on the board, truncating any later moves. */
   const onMove = (from: string, to: string, promotion?: string) => {
@@ -161,6 +409,14 @@ export function AnalysisPage(): React.JSX.Element {
         enPassant: mv.flags.includes('e'),
       },
     ]);
+    setEvalHistory((prev) => {
+      const next: Record<number, number> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        const ply = Number(k);
+        if (ply <= cursor) next[ply] = v;
+      }
+      return next;
+    });
     setCursor((n) => n + 1);
   };
 
@@ -179,50 +435,62 @@ export function AnalysisPage(): React.JSX.Element {
     setStartFen(c.fen());
     setMoves([]);
     setCursor(0);
+    setEvalHistory({});
+    setEvalCp(null);
   };
 
   const loadPgn = () => {
-    const trimmed = pgnInput.trim();
-    if (!trimmed) {
+    const parsed = parsePgn(pgnInput);
+    if (!parsed) {
       toast.error('PGNを読み込めませんでした。');
       return;
     }
-    const c = new Chess();
+    setStartFen(parsed.startFen);
+    setFenInput(parsed.startFen);
+    setMoves(parsed.moves);
+    setCursor(parsed.moves.length);
+    setEvalHistory({});
+    setEvalCp(null);
+  };
+
+  const buildCurrentPgn = useCallback(() => {
+    return buildPgn({
+      event: '検討',
+      white: 'White',
+      black: 'Black',
+      result: '*',
+      moves: moves.map((m) => m.san),
+      fen: startFen !== START ? startFen : undefined,
+    });
+  }, [moves, startFen]);
+
+  const copyPgn = async () => {
     try {
-      c.loadPgn(trimmed);
+      await navigator.clipboard.writeText(buildCurrentPgn());
+      toast.ok('PGNをコピーしました');
     } catch {
-      toast.error('PGNを読み込めませんでした。');
-      return;
+      toast.error('コピーに失敗しました');
     }
-    const hist = c.history({ verbose: true });
-    const pgnFen = c.getHeaders()['FEN'];
-    const baseFen = pgnFen || START;
-    if (hist.length === 0 && !pgnFen) {
-      toast.error('PGNを読み込めませんでした。');
-      return;
-    }
-    const replay = new Chess(baseFen);
-    const loadedMoves: GradedMove[] = [];
-    for (let i = 0; i < hist.length; i++) {
-      const m = hist[i];
-      replay.move({ from: m.from, to: m.to, promotion: m.promotion });
-      loadedMoves.push({
-        ply: i + 1,
-        san: m.san,
-        from: m.from as never,
-        to: m.to as never,
-        piece: m.piece,
-        captured: m.captured,
-        color: m.color,
-        promotion: m.promotion,
-        fen: replay.fen(),
-        castle: m.flags.includes('k') || m.flags.includes('q'),
-        enPassant: m.flags.includes('e'),
-      });
-    }
-    setStartFen(baseFen);
-    setMoves(loadedMoves);
-    setCursor(loadedMoves.length);
+  };
+
+  const savePgnFile = () => {
+    const pgn = buildCurrentPgn();
+    const blob = new Blob([pgn], { type: 'application/x-chess-pgn;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const now = new Date();
+    const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(
+      now.getDate(),
+    ).padStart(2, '0')}-${String(now.getHours()).padStart(2, '0')}${String(
+      now.getMinutes(),
+    ).padStart(2, '0')}`;
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `analysis-${stamp}.pgn`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    toast.ok('PGNを保存しました');
   };
 
   const reset = () => {
@@ -231,6 +499,8 @@ export function AnalysisPage(): React.JSX.Element {
     setStartFen(START);
     setFenInput(START);
     setPgnInput('');
+    setEvalHistory({});
+    setEvalCp(null);
   };
 
   return (
@@ -264,11 +534,29 @@ export function AnalysisPage(): React.JSX.Element {
             {busy ? <span className="dim">（計算中）</span> : null}
           </div>
           <PlyNav cursor={cursor} total={moves.length} onSelect={setCursor} />
+          {moves.length >= 2 ? (
+            <EvalGraph
+              totalPlies={moves.length}
+              cursor={clampedCursor}
+              evalHistory={evalHistory}
+              onSelect={setCursor}
+            />
+          ) : null}
         </div>
 
         <div className="card card--pad">
           <h3 className="card__title">指し手</h3>
           <MoveList moves={moves} cursor={cursor} onSelect={setCursor} />
+          <div className="board-tools board-tools--wrap" style={{ marginTop: 10 }}>
+            <button className="btn btn--sm" onClick={() => void copyPgn()}>
+              <Icon path={ICONS.copy} size={15} />
+              PGNコピー
+            </button>
+            <button className="btn btn--sm" onClick={savePgnFile}>
+              <Icon path={ICONS.download} size={15} />
+              .pgn保存
+            </button>
+          </div>
         </div>
 
         <div className="card card--pad">

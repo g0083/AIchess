@@ -5,9 +5,10 @@
  * is what keeps the responsive layout identical across all three.
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Board, toKey, type ShapeHint } from './Board';
+import { Board, pieceDataUri, toKey, type ShapeHint } from './Board';
 import { Icon, ICONS } from './ui';
 import { formatClock } from '../chess/clock';
+import type { PieceRole } from '../chess/pieces';
 import { materialSummary, PIECE_JA, type Color, type PieceSymbol } from '../chess/rules';
 import type { SessionApi } from '../chess/session';
 import { playSound } from '../chess/sound';
@@ -20,6 +21,15 @@ import {
   type MoveAdvice,
   type OpponentThreat,
 } from '../chess/coach';
+
+const SYMBOL_TO_ROLE: Record<PieceSymbol, PieceRole> = {
+  k: 'king',
+  q: 'queen',
+  r: 'rook',
+  b: 'bishop',
+  n: 'knight',
+  p: 'pawn',
+};
 
 export interface PlayerInfo {
   name: string;
@@ -72,6 +82,7 @@ export function GameView(props: GameViewProps): React.JSX.Element {
   const showEval = props.showEval ?? false;
   const showClocks = props.showClocks ?? true;
   const allowHint = props.allowHint ?? true;
+  const theme = useSettings((s) => s.theme);
   const hintLevel = useSettings((s) => s.ai.hintLevel);
   const highlightLastMove = useSettings((s) => s.highlightLastMove);
   const coachExplanation = useSettings((s) => s.coachExplanation);
@@ -84,6 +95,41 @@ export function GameView(props: GameViewProps): React.JSX.Element {
 
   const interactive = !result.over && isLive && (youAre === null || turn === youAre);
   const summary = useMemo(() => materialSummary(session.moves), [session.moves]);
+  const whiteAdv = summary.balance > 0 ? summary.balance : 0;
+  const blackAdv = summary.balance < 0 ? -summary.balance : 0;
+
+  // Keyboard shortcuts for move navigation and board flip
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+        const ce = target.getAttribute?.('contenteditable');
+        if (target.isContentEditable || ce === '' || ce === 'true') return;
+      }
+
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        session.setCursor(Math.max(0, session.cursor - 1));
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        session.setCursor(Math.min(session.moves.length, session.cursor + 1));
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        session.setCursor(0);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        session.setCursor(session.moves.length);
+      } else if (e.key === 'f' || e.key === 'F') {
+        e.preventDefault();
+        onFlip();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [session.cursor, session.moves.length, session.setCursor, onFlip]);
 
   // Sound effects on move count increase or game end
   const prevMoveCountRef = useRef(session.moves.length);
@@ -205,6 +251,8 @@ export function GameView(props: GameViewProps): React.JSX.Element {
               you={youAre === 'b'}
               clock={showClocks ? session.readClock('b') : null}
               summary={summary.black}
+              advantage={blackAdv}
+              theme={theme}
               onSave={session.saveByoyomi}
             />
             <PlayerCard
@@ -214,6 +262,8 @@ export function GameView(props: GameViewProps): React.JSX.Element {
               you={youAre === 'w'}
               clock={showClocks ? session.readClock('w') : null}
               summary={summary.white}
+              advantage={whiteAdv}
+              theme={theme}
               onSave={session.saveByoyomi}
             />
           </>
@@ -226,6 +276,8 @@ export function GameView(props: GameViewProps): React.JSX.Element {
               you={youAre === 'w'}
               clock={showClocks ? session.readClock('w') : null}
               summary={summary.white}
+              advantage={whiteAdv}
+              theme={theme}
               onSave={session.saveByoyomi}
             />
             <PlayerCard
@@ -235,6 +287,8 @@ export function GameView(props: GameViewProps): React.JSX.Element {
               you={youAre === 'b'}
               clock={showClocks ? session.readClock('b') : null}
               summary={summary.black}
+              advantage={blackAdv}
+              theme={theme}
               onSave={session.saveByoyomi}
             />
           </>
@@ -346,6 +400,8 @@ function PlayerCard({
   you,
   clock,
   summary,
+  advantage,
+  theme,
   onSave,
 }: {
   info: PlayerInfo;
@@ -354,10 +410,13 @@ function PlayerCard({
   you: boolean;
   clock: { remaining: number; periodsLeft: number; canSave: boolean; flagged: boolean } | null;
   summary: { role: PieceSymbol; count: number }[];
+  advantage: number;
+  theme: string;
   onSave: () => void;
 }): React.JSX.Element {
   const low = clock !== null && Number.isFinite(clock.remaining) && clock.remaining < 30_000;
   const initial = [...info.name][0] ?? '?';
+  const capturedColor = side === 'w' ? 'black' : 'white';
 
   return (
     <div className={`player-card${active ? ' player-card--active' : ''}`}>
@@ -374,9 +433,25 @@ function PlayerCard({
           ) : null}
         </span>
         {info.sub ? <span className="player-card__sub">{info.sub}</span> : null}
-        {summary.length > 0 ? (
-          <span className="player-card__sub">
-            {summary.map((s) => `${PIECE_JA[s.role].slice(0, 3)}×${s.count}`).join(' ')}
+        {summary.length > 0 || advantage > 0 ? (
+          <span className="player-card__captured" aria-label="獲得駒">
+            {summary.map((s) => (
+              <span
+                key={s.role}
+                className="captured-piece"
+                title={`${PIECE_JA[s.role]} ${s.count}`}
+              >
+                <img
+                  className="captured-piece__icon"
+                  src={pieceDataUri(SYMBOL_TO_ROLE[s.role], capturedColor, theme)}
+                  alt={PIECE_JA[s.role]}
+                  width={17}
+                  height={17}
+                />
+                <span className="captured-piece__count">×{s.count}</span>
+              </span>
+            ))}
+            {advantage > 0 ? <span className="captured-adv num">+{advantage}</span> : null}
           </span>
         ) : null}
       </span>

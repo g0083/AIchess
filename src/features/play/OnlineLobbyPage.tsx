@@ -3,10 +3,11 @@
  */
 import { useEffect, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { Dialog, Field, Icon, ICONS } from '../../components/ui';
+import { Dialog, Field, Icon, ICONS, Segmented } from '../../components/ui';
 import { QrInvite } from '../../p2p/QrCode';
 import { QrScanner } from '../../p2p/QrScanner';
 import { makeRoomCode, formatRoomCode } from '../../p2p/roomCodes';
+import type { HostSideChoice } from '../../p2p/useP2P';
 import { getPublicOrigin, parseRoomInput } from '../../config/site';
 import { useSettings, playerName } from '../../store/settings';
 import { CLOCK_PRESETS } from '../../chess/clock';
@@ -22,6 +23,7 @@ export function OnlineLobbyPage(): React.JSX.Element {
   const set = useSettings((s) => s.set);
 
   const [room, setRoom] = useState(() => makeRoomCode());
+  const [hostSide, setHostSide] = useState<HostSideChoice>('w');
   const [scanning, setScanning] = useState(false);
   const [input, setInput] = useState('');
   const [pending, setPending] = useState<string | null>(null);
@@ -57,8 +59,8 @@ export function OnlineLobbyPage(): React.JSX.Element {
   const origin = getPublicOrigin();
 
   const host = () =>
-    nav(`/play/online/host?room=${encodeURIComponent(room)}`, {
-      state: { room, whiteName: playerName(name), clockPresetId },
+    nav(`/play/online/host?room=${encodeURIComponent(room)}&side=${encodeURIComponent(hostSide)}`, {
+      state: { room, whiteName: playerName(name), clockPresetId, hostSide },
     });
 
   const join = (code: string) =>
@@ -147,6 +149,18 @@ export function OnlineLobbyPage(): React.JSX.Element {
               </option>
             ))}
           </select>
+        </Field>
+        <Field label="自分の手番">
+          <Segmented
+            label="自分の手番"
+            value={hostSide}
+            onChange={setHostSide}
+            options={[
+              { value: 'w', label: '先手・白' },
+              { value: 'b', label: '後手・黒' },
+              { value: 'random', label: 'ランダム' },
+            ]}
+          />
         </Field>
 
         <QrInvite code={room} />

@@ -40,6 +40,7 @@ export function LocalGamePage(): React.JSX.Element {
   const [finished, setFinished] = useState(false);
   const [saved, setSaved] = useState(false);
   const [confirmAction, setConfirmAction] = useState<ConfirmAction>(null);
+  const [clockPaused, setClockPaused] = useState(false);
 
   const session = useSession({
     clock: dualClock ? clockCfg : undefined,
@@ -53,8 +54,23 @@ export function LocalGamePage(): React.JSX.Element {
   }, [session.clock]);
 
   useEffect(() => {
+    if (session.result.over) {
+      setClockPaused(false);
+    }
+  }, [session.result.over]);
+
+  useEffect(() => {
+    if (clockPaused && session.clock?.runningSide() !== null) {
+      setClockPaused(false);
+    }
+  }, [session.ply, clockPaused, session.clock]);
+
+  useEffect(() => {
     if (!autoFlip || session.result.over) return;
-    setOrientation(session.turn);
+    const timer = window.setTimeout(() => {
+      setOrientation(session.turn);
+    }, 350);
+    return () => window.clearTimeout(timer);
   }, [autoFlip, session.turn, session.result.over]);
 
   useEffect(() => {
@@ -114,6 +130,26 @@ export function LocalGamePage(): React.JSX.Element {
         }
         actions={
           <div className="board-tools board-tools--wrap">
+            {dualClock ? (
+              <button
+                type="button"
+                className={`btn btn--sm${clockPaused ? ' btn--primary' : ''}`}
+                disabled={session.result.over}
+                onClick={() => {
+                  if (clockPaused) {
+                    session.clock?.resume(session.turn);
+                    session.refreshClock();
+                    setClockPaused(false);
+                  } else {
+                    session.clock?.pause();
+                    session.refreshClock();
+                    setClockPaused(true);
+                  }
+                }}
+              >
+                {clockPaused ? '再開' : '一時停止'}
+              </button>
+            ) : null}
             <button
               type="button"
               className="btn btn--sm"
@@ -210,6 +246,7 @@ export function LocalGamePage(): React.JSX.Element {
               onClick={() => {
                 setFinished(false);
                 setSaved(false);
+                setClockPaused(false);
                 session.reset();
               }}
             >

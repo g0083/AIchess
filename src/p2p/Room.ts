@@ -11,10 +11,11 @@
  * structurally impossible rather than something we have to detect afterwards.
  */
 import { joinRoom, selfId } from 'trystero/nostr';
+import { getRelayConfig } from '../config/site';
 import { P2P_APP_ID } from './roomCodes';
 
 export type Role = 'host' | 'guest';
-export type RoomStatus = 'idle' | 'connecting' | 'connected' | 'failed' | 'closed';
+export type RoomStatus = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'failed' | 'closed';
 export type OfferAction = 'offer' | 'accept' | 'decline';
 
 export interface Peer {
@@ -31,6 +32,7 @@ export interface AuthState {
   wMs?: number;
   bMs?: number;
   turn?: 'w' | 'b';
+  hostColor?: 'w' | 'b';
   sentAt?: number;
   clockPresetId?: string;
   reset?: boolean;
@@ -97,8 +99,18 @@ export class Room {
     this.h = handlers;
     this.setStatus('connecting');
 
+    const relayCfg = getRelayConfig();
+    const joinConfig: Record<string, unknown> = { appId: P2P_APP_ID };
+    if (relayCfg.relays && relayCfg.relays.length > 0) {
+      joinConfig.relayUrls = relayCfg.relays;
+      joinConfig.relayConfig = { urls: relayCfg.relays };
+    }
+    if (relayCfg.iceServers && relayCfg.iceServers.length > 0) {
+      joinConfig.rtcConfig = { iceServers: relayCfg.iceServers };
+    }
+
     this.room = joinRoom(
-      { appId: P2P_APP_ID },
+      joinConfig as Parameters<typeof joinRoom>[0],
       this.code,
       { onJoinError: (details) => this.onRelayError(details) },
     ) as unknown as RoomInternal;
@@ -270,12 +282,13 @@ export class Room {
 
   private handleLeave(id: string) {
     this.peers.delete(id);
-    if (id === this.opponentId) {
+    const wasOpponent = id === this.opponentId;
+    if (wasOpponent) {
       this.opponentId = null;
       this.h.onPeerLeave?.(id);
     }
     if (this.peers.size === 0 && this._status !== 'closed') {
-      this.setStatus('idle');
+      this.setStatus(wasOpponent ? 'reconnecting' : 'idle');
     }
   }
 

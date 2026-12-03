@@ -209,9 +209,17 @@ export const useProgress = create<ProgressState>()((set, get) => ({
   touch: () => {
     const today = todayKey();
     const { lastActiveDay, streak } = get();
-    if (lastActiveDay === today) return;
+    if (lastActiveDay === today) {
+      if (streak >= 3) {
+        get().grantAchievement('streak-3');
+      }
+      return;
+    }
     const next = daysBetween(lastActiveDay, today) === 1 ? streak + 1 : 1;
     set({ lastActiveDay: today, streak: next });
+    if (next >= 3) {
+      get().grantAchievement('streak-3');
+    }
     scheduleSave();
   },
 
@@ -236,6 +244,10 @@ export const useProgress = create<ProgressState>()((set, get) => ({
     });
     if (correct) {
       get().grantAchievement('first-puzzle');
+      const totalSolved = Object.values(daily).reduce((sum, d) => sum + d.solved, 0);
+      if (totalSolved >= 20) {
+        get().grantAchievement('puzzles-20');
+      }
     }
     scheduleSave();
     get().touch();
@@ -261,6 +273,10 @@ export const useProgress = create<ProgressState>()((set, get) => ({
       }
     }
     set({ lessons, unlockedClass });
+    get().grantAchievement('first-lesson');
+    if (unlockedClass > cur.unlockedClass || unlockedClass >= 1) {
+      get().grantAchievement('class-clear');
+    }
     scheduleSave();
     get().touch();
   },
@@ -269,13 +285,22 @@ export const useProgress = create<ProgressState>()((set, get) => ({
     const classTests = { ...get().classTests, [level]: { passed: true, score } };
     const unlockedClass = Math.max(get().unlockedClass, Math.min(8, level + 1));
     set({ classTests, unlockedClass });
+    if (unlockedClass >= 1) {
+      get().grantAchievement('class-clear');
+    }
     scheduleSave();
   },
 
   setOpeningMastery: (id, v) => {
-    const openings = { ...get().openings, [id]: Math.max(get().openings[id] ?? 0, v) };
+    const clamped = Math.max(0, Math.min(1, v));
+    const nextVal = Math.max(get().openings[id] ?? 0, clamped);
+    const openings = { ...get().openings, [id]: nextVal };
     set({ openings });
+    if (nextVal >= 0.8) {
+      get().grantAchievement('opening-master');
+    }
     scheduleSave();
+    get().touch();
   },
 
   grantAchievement: (id) => {

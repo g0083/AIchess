@@ -14,11 +14,12 @@
  * Getting (2) wrong renders a fully transparent board - exactly what shipped,
  * with no error anywhere.
  */
-import { describe, expect, it, beforeAll } from 'vitest';
+import { describe, expect, it, beforeAll, afterEach, vi } from 'vitest';
 import { createRoot } from 'react-dom/client';
 import { act, createElement } from 'react';
-import { Board } from '../src/components/Board';
+import { Board, PromotionDialog } from '../src/components/Board';
 import { PALETTES, pieceCss, paletteFor } from '../src/chess/pieces';
+import { useSettings } from '../src/store/settings';
 
 const START = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 
@@ -50,6 +51,16 @@ beforeAll(() => {
       toJSON: () => ({}),
     } as DOMRect;
   };
+});
+
+afterEach(() => {
+  act(() => {
+    useSettings.getState().patch({
+      theme: 'washi',
+      showCoordinates: true,
+      showMoveHints: true,
+    });
+  });
 });
 
 function mountBoard(props: Record<string, unknown> = {}) {
@@ -200,5 +211,73 @@ describe('Board', () => {
 
   it('emits a different palette per theme', () => {
     expect(pieceCss(paletteFor('washi'))).not.toBe(pieceCss(paletteFor('ink')));
+  });
+
+  it('renders promotion piece SVGs, labels, and focuses the queen button', () => {
+    const onSelect = vi.fn();
+    const onCancel = vi.fn();
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    act(() => {
+      root.render(
+        createElement(PromotionDialog, {
+          color: 'w',
+          theme: 'washi',
+          onSelect,
+          onCancel,
+        }),
+      );
+    });
+
+    const buttons = [...container.querySelectorAll<HTMLButtonElement>('.promo-dialog__pieces .promo-btn')];
+    expect(buttons.length).toBe(4);
+    expect(buttons.map((b) => b.textContent?.trim())).toEqual([
+      'クイーン',
+      'ナイト',
+      'ルーク',
+      'ビショップ',
+    ]);
+    for (const btn of buttons) {
+      const img = btn.querySelector<HTMLImageElement>('img.promo-btn__icon');
+      expect(img).not.toBeNull();
+      expect(img!.getAttribute('src')).toMatch(/^data:image\/svg\+xml;base64,/);
+    }
+    expect(document.activeElement).toBe(buttons[0]);
+
+    act(() => {
+      buttons[1].click();
+    });
+    expect(onSelect).toHaveBeenCalledWith('n');
+
+    const cancelBtn = container.querySelector<HTMLButtonElement>('.promo-dialog .btn--ghost')!;
+    act(() => {
+      cancelBtn.click();
+    });
+    expect(onCancel).toHaveBeenCalledTimes(1);
+
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  it('syncs coordinates and theme changes from settings store', () => {
+    const { container, unmount } = mountBoard({ allowPremove: true });
+    expect(container.querySelectorAll('coords').length).toBeGreaterThan(0);
+
+    act(() => {
+      useSettings.getState().set('showCoordinates', false);
+    });
+    expect(container.querySelectorAll('coords').length).toBe(0);
+
+    act(() => {
+      useSettings.getState().set('theme', 'ink');
+    });
+    const css = (document.querySelector('#cg-piece-set') as HTMLStyleElement).textContent!;
+    const blackLine = css.split('\n').find((r) => r.includes('piece.king.black'))!;
+    const blackSvg = Buffer.from(blackLine.match(/base64,([^)]+)\)/)![1], 'base64').toString('utf8');
+    expect(blackSvg).toContain(PALETTES.ink.blackFill);
+
+    unmount();
   });
 });

@@ -231,6 +231,39 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.player-card__captured {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
+  font-size: var(--fs-xs);
+  color: var(--ink-soft);
+}
+.captured-piece {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+}
+.captured-piece__icon {
+  width: 17px;
+  height: 17px;
+  display: block;
+  flex: none;
+}
+.captured-piece__count {
+  font-family: var(--font-num);
+  font-size: 11px;
+  line-height: 1;
+  color: var(--ink-faint);
+}
+.captured-adv {
+  font-family: var(--font-num);
+  font-size: var(--fs-xs);
+  font-weight: 700;
+  color: var(--brass-deep);
+  margin-left: 2px;
+}
 
 /* --- clocks -------------------------------------------------------------- */
 .clock {

@@ -213,5 +213,24 @@
 }
 .promo-btn {
   min-width: 72px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 8px 10px;
 }
-
+.promo-btn:focus-visible {
+  outline: 2px solid var(--brass);
+  outline-offset: 2px;
+}
+.promo-btn__icon {
+  width: 36px;
+  height: 36px;
+  display: block;
+  pointer-events: none;
+}
+.promo-btn__label {
+  font-size: var(--fs-xs);
+  line-height: 1.2;
+}

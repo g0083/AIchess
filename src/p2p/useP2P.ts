@@ -14,8 +14,10 @@ import type { GradedMove } from '../chess/session';
 
 const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 const CHAT_LIMIT = 80;
+const RECONNECT_GRACE_SECONDS = 60;
 
 export type OfferState = 'none' | 'sent' | 'received';
+export type HostSideChoice = 'w' | 'b' | 'random';
 
 export interface ChatLine {
   id: number;
@@ -32,6 +34,8 @@ export interface P2PApi {
   peer: Peer | null;
   pingMs: number | null;
   myColor: Color;
+  hostColor: Color;
+  reconnectSecondsLeft: number | null;
   fen: string;
   displayFen: string;
   turn: Color;
@@ -45,6 +49,8 @@ export interface P2PApi {
   finished: boolean;
   finishedReason: string;
   chat: ChatLine[];
+  unreadChat: number;
+  clearUnreadChat: () => void;
   sendChat: (text: string) => void;
   /** Applies or proposes a move from the given squares. */
   play: (from: string, to: string, promotion?: string) => void;
@@ -66,6 +72,7 @@ export interface UseP2POptions {
   code: string;
   role: 'host' | 'guest';
   myName: string;
+  hostSide?: HostSideChoice;
   clock: ClockConfig;
   clockPresetId?: string;
   onFinish?: (result: '1-0' | '0-1' | '1/2-1/2', moves: GradedMove[], reason: string) => void;
@@ -84,6 +91,7 @@ const STATUS_TEXT: Record<RoomStatus, string> = {
   idle: '相手を待っています',
   connecting: '接続しています…',
   connected: '接続しました',
+  reconnecting: '相手の再接続を待っています',
   failed: '接続できませんでした',
   closed: '切断しました',
 };
@@ -91,6 +99,12 @@ const STATUS_TEXT: Record<RoomStatus, string> = {
 function sanitizeChat(raw: string): string {
   // eslint-disable-next-line no-control-regex
   return raw.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 500);
+}
+
+function resolveHostSide(choice?: HostSideChoice): Color {
+  if (choice === 'b') return 'b';
+  if (choice === 'random') return Math.random() < 0.5 ? 'w' : 'b';
+  return 'w';
 }
 
 export function useP2P(opts: UseP2POptions): P2PApi {
@@ -110,22 +124,35 @@ export function useP2P(opts: UseP2POptions): P2PApi {
   const savedRef = useRef(false);
   const chatIdRef = useRef(0);
   const clockSyncRef = useRef<GuestClockSync | null>(null);
+  const reconnectTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const hadConnectedRef = useRef(false);
 
+  const [hostColor, setHostColor] = useState<Color>(() =>
+    role === 'host' ? resolveHostSide(opts.hostSide) : 'w',
+  );
   const [ready, setReady] = useState(false);
   const [status, setStatus] = useState<RoomStatus>('idle');
   const [statusDetail, setStatusDetail] = useState<string | undefined>();
   const [peer, setPeer] = useState<Peer | null>(null);
   const [pingMs, setPingMs] = useState<number | null>(null);
+  const [reconnectSecondsLeft, setReconnectSecondsLeft] = useState<number | null>(null);
   const [fen, setFen] = useState(chessRef.current.fen());
   const [moves, setMoves] = useState<GradedMove[]>([]);
   const [cursor, setCursor] = useState(0);
   const [finished, setFinished] = useState(false);
   const [finishedReason, setFinishedReason] = useState('');
   const [chat, setChat] = useState<ChatLine[]>([]);
+  const [unreadChat, setUnreadChat] = useState(0);
   const [drawOfferState, setDrawOfferState] = useState<OfferState>('none');
   const [rematchState, setRematchState] = useState<OfferState>('none');
   const [clockGen, setClockGen] = useState(0);
   const [, setTicks] = useState(0);
+
+  const hostColorRef = useRef<Color>(hostColor);
+  hostColorRef.current = hostColor;
+  const myColor: Color = role === 'host' ? hostColor : hostColor === 'w' ? 'b' : 'w';
+  const myColorRef = useRef<Color>(myColor);
+  myColorRef.current = myColor;
 
   const readyRef = useRef(ready);
   readyRef.current = ready;
@@ -136,7 +163,13 @@ export function useP2P(opts: UseP2POptions): P2PApi {
   const rematchStateRef = useRef(rematchState);
   rematchStateRef.current = rematchState;
 
-  const myColor: Color = role === 'host' ? 'w' : 'b';
+  const clearReconnectTimer = useCallback(() => {
+    if (reconnectTimerRef.current !== null) {
+      clearInterval(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    setReconnectSecondsLeft(null);
+  }, []);
 
   const buildAuthState = useCallback((reset?: boolean): AuthState => {
     clockRef.current.refresh();
@@ -151,6 +184,7 @@ export function useP2P(opts: UseP2POptions): P2PApi {
       wMs: Number.isFinite(wRem) ? Math.round(wRem) : undefined,
       bMs: Number.isFinite(bRem) ? Math.round(bRem) : undefined,
       turn: chessRef.current.turn(),
+      hostColor: hostColorRef.current,
       sentAt: Date.now(),
       clockPresetId: clockPresetIdRef.current,
       ...(reset ? { reset: true } : {}),
@@ -188,60 +222,93 @@ export function useP2P(opts: UseP2POptions): P2PApi {
     return true;
   }, []);
 
-  const finishGame = useCallback((winner: Color | 'draw', reason: string) => {
-    if (savedRef.current) return;
-    savedRef.current = true;
-    finishedRef.current = true;
-    setFinished(true);
-    setFinishedReason(reason);
-    setDrawOfferState('none');
-    clockRef.current.stop();
-    if (clockSyncRef.current) {
-      clockSyncRef.current = { ...clockSyncRef.current, running: false };
-    }
-    const result: '1-0' | '0-1' | '1/2-1/2' =
-      winner === 'draw' ? '1/2-1/2' : winner === 'w' ? '1-0' : '0-1';
-    onFinishRef.current?.(result, movesRef.current, reason);
-  }, []);
+  const finishGame = useCallback(
+    (winner: Color | 'draw', reason: string) => {
+      if (savedRef.current) return;
+      savedRef.current = true;
+      finishedRef.current = true;
+      clearReconnectTimer();
+      setFinished(true);
+      setFinishedReason(reason);
+      setDrawOfferState('none');
+      clockRef.current.stop();
+      if (clockSyncRef.current) {
+        clockSyncRef.current = { ...clockSyncRef.current, running: false };
+      }
+      const result: '1-0' | '0-1' | '1/2-1/2' =
+        winner === 'draw' ? '1/2-1/2' : winner === 'w' ? '1-0' : '0-1';
+      onFinishRef.current?.(result, movesRef.current, reason);
+    },
+    [clearReconnectTimer],
+  );
+
+  const restartWithOption = useCallback(
+    (swapSides: boolean) => {
+      if (swapSides) {
+        const nextHostColor: Color = hostColorRef.current === 'w' ? 'b' : 'w';
+        hostColorRef.current = nextHostColor;
+        myColorRef.current = role === 'host' ? nextHostColor : nextHostColor === 'w' ? 'b' : 'w';
+        setHostColor(nextHostColor);
+      }
+      clearReconnectTimer();
+      chessRef.current = new Chess();
+      movesRef.current = [];
+      savedRef.current = false;
+      finishedRef.current = false;
+      clockSyncRef.current = null;
+      setMoves([]);
+      setCursor(0);
+      setFen(chessRef.current.fen());
+      setFinished(false);
+      setFinishedReason('');
+      setDrawOfferState('none');
+      setRematchState('none');
+      clockRef.current.dispose();
+      clockRef.current = new Clock(clockCfgRef.current);
+      setClockGen((g) => g + 1);
+      if (readyRef.current) {
+        clockRef.current.start();
+      }
+      if (role === 'host') {
+        roomRef.current?.sendState(buildAuthState(true));
+      }
+    },
+    [role, buildAuthState, clearReconnectTimer],
+  );
 
   const restart = useCallback(() => {
-    chessRef.current = new Chess();
-    movesRef.current = [];
-    savedRef.current = false;
-    finishedRef.current = false;
-    clockSyncRef.current = null;
-    setMoves([]);
-    setCursor(0);
-    setFen(chessRef.current.fen());
-    setFinished(false);
-    setFinishedReason('');
-    setDrawOfferState('none');
-    setRematchState('none');
-    clockRef.current.dispose();
-    clockRef.current = new Clock(clockCfgRef.current);
-    setClockGen((g) => g + 1);
-    if (readyRef.current) {
-      clockRef.current.start();
-    }
-    if (role === 'host') {
-      roomRef.current?.sendState(buildAuthState(true));
-    }
-  }, [role, buildAuthState]);
+    restartWithOption(false);
+  }, [restartWithOption]);
 
   // --- room lifecycle ----------------------------------------------------
   useEffect(() => {
     if (!code) return;
+    hadConnectedRef.current = false;
     const room = new Room(code, role, myName, {
       onStatus: (s, detail) => {
         setStatus(s);
         setStatusDetail(detail);
-        if (s === 'connected') setReady(true);
+        if (s === 'connected') {
+          hadConnectedRef.current = true;
+          setReady(true);
+        }
       },
       onRenamed: setPeer,
       onPeerJoin: (p) => {
+        const wasReconnecting = reconnectTimerRef.current !== null;
+        hadConnectedRef.current = true;
+        clearReconnectTimer();
         setPeer(p);
         setReady(true);
+        setStatusDetail(undefined);
         if (role === 'host') {
+          if (!finishedRef.current) {
+            if (wasReconnecting) {
+              clockRef.current.resume(chessRef.current.turn());
+            } else if (clockRef.current.runningSide() === null) {
+              clockRef.current.start();
+            }
+          }
           room.sendState(buildAuthState(false), p.id);
         } else {
           room.requestState();
@@ -252,16 +319,57 @@ export function useP2P(opts: UseP2POptions): P2PApi {
         setReady(false);
         setDrawOfferState('none');
         setRematchState('none');
+        if (hadConnectedRef.current && !finishedRef.current) {
+          clockRef.current.pause();
+          if (clockSyncRef.current && clockSyncRef.current.running) {
+            const sync = clockSyncRef.current;
+            const elapsed = performance.now() - sync.syncedAt;
+            clockSyncRef.current = {
+              ...sync,
+              wMs:
+                sync.turn === 'w' && Number.isFinite(sync.wMs)
+                  ? Math.max(0, sync.wMs - elapsed)
+                  : sync.wMs,
+              bMs:
+                sync.turn === 'b' && Number.isFinite(sync.bMs)
+                  ? Math.max(0, sync.bMs - elapsed)
+                  : sync.bMs,
+              syncedAt: performance.now(),
+              running: false,
+            };
+          }
+          clearReconnectTimer();
+          let left = RECONNECT_GRACE_SECONDS;
+          setReconnectSecondsLeft(left);
+          reconnectTimerRef.current = setInterval(() => {
+            left -= 1;
+            if (left <= 0) {
+              clearReconnectTimer();
+              setStatus('idle');
+              setStatusDetail('相手の再接続がタイムアウトしました');
+            } else {
+              setReconnectSecondsLeft(left);
+            }
+          }, 1000);
+        }
       },
       onMoveProposal: (from, to, promotion) => {
         if (role !== 'host') return;
         if (finishedRef.current || drawOfferStateRef.current !== 'none') return;
-        if (chessRef.current.turn() !== 'b') return;
+        const guestColor: Color = hostColorRef.current === 'w' ? 'b' : 'w';
+        if (chessRef.current.turn() !== guestColor) return;
         if (commit(from, to, promotion)) {
           room.sendState(buildAuthState(false));
         }
       },
       onState: (state) => {
+        if (state.hostColor === 'w' || state.hostColor === 'b') {
+          hostColorRef.current = state.hostColor;
+          myColorRef.current =
+            role === 'host' ? state.hostColor : state.hostColor === 'w' ? 'b' : 'w';
+          setHostColor(state.hostColor);
+        }
+
         if (state.reset) {
           savedRef.current = false;
           finishedRef.current = false;
@@ -323,7 +431,10 @@ export function useP2P(opts: UseP2POptions): P2PApi {
         const presetUntimed =
           state.clockPresetId !== undefined && clockById(state.clockPresetId).mode === 'untimed';
         const untimed =
-          presetUntimed || (state.wMs === undefined && state.bMs === undefined && clockCfgRef.current.mode === 'untimed');
+          presetUntimed ||
+          (state.wMs === undefined &&
+            state.bMs === undefined &&
+            clockCfgRef.current.mode === 'untimed');
         if (untimed || (typeof state.wMs === 'number' && typeof state.bMs === 'number')) {
           clockSyncRef.current = {
             wMs: typeof state.wMs === 'number' ? state.wMs : Infinity,
@@ -342,8 +453,9 @@ export function useP2P(opts: UseP2POptions): P2PApi {
           ...prev.slice(-(CHAT_LIMIT - 1)),
           { id: ++chatIdRef.current, name, text: clean, mine: false },
         ]);
+        setUnreadChat((n) => n + 1);
       },
-      onResign: () => finishGame(myColor, '相手が投了しました'),
+      onResign: () => finishGame(myColorRef.current, '相手が投了しました'),
       onDraw: (action) => {
         if (finishedRef.current) return;
         if (action === 'offer') {
@@ -360,7 +472,7 @@ export function useP2P(opts: UseP2POptions): P2PApi {
         if (action === 'offer') {
           setRematchState('received');
         } else if (action === 'accept') {
-          restart();
+          restartWithOption(true);
         } else if (action === 'decline') {
           setRematchState('none');
         }
@@ -378,6 +490,7 @@ export function useP2P(opts: UseP2POptions): P2PApi {
 
     return () => {
       if (reqTimer !== null) clearTimeout(reqTimer);
+      clearReconnectTimer();
       room.close();
       roomRef.current = null;
       clockRef.current.dispose();
@@ -443,14 +556,14 @@ export function useP2P(opts: UseP2POptions): P2PApi {
     (from: string, to: string, promotion?: string) => {
       if (finished || drawOfferState !== 'none' || !ready) return;
       if (role === 'host') {
-        if (chessRef.current.turn() !== 'w') return;
+        if (chessRef.current.turn() !== myColorRef.current) return;
         if (commit(from, to, promotion)) {
           roomRef.current?.sendState(buildAuthState(false));
         }
       } else {
         // Validate locally for feedback, but do not mutate: the host decides.
         const c = new Chess(fen);
-        if (c.turn() !== 'b') return;
+        if (c.turn() !== myColorRef.current) return;
         const candidates = c.moves({ verbose: true }).filter((m) => m.from === from && m.to === to);
         const legal =
           (promotion ? candidates.find((m) => m.promotion === promotion) : undefined) ?? candidates[0];
@@ -460,12 +573,17 @@ export function useP2P(opts: UseP2POptions): P2PApi {
     [finished, drawOfferState, ready, role, fen, commit, buildAuthState],
   );
 
+  const clearUnreadChat = useCallback(() => {
+    setUnreadChat(0);
+  }, []);
+
   const sendChat = useCallback(
     (text: string) => {
       if (!readyRef.current) return;
       const t = sanitizeChat(text);
       if (!t) return;
       roomRef.current?.sendChat(t);
+      setUnreadChat(0);
       setChat((prev) => [
         ...prev.slice(-(CHAT_LIMIT - 1)),
         { id: ++chatIdRef.current, name: myName, text: t, mine: true },
@@ -477,8 +595,8 @@ export function useP2P(opts: UseP2POptions): P2PApi {
   const resign = useCallback(() => {
     if (finishedRef.current) return;
     roomRef.current?.sendResign();
-    finishGame(myColor === 'w' ? 'b' : 'w', '投了');
-  }, [myColor, finishGame]);
+    finishGame(myColorRef.current === 'w' ? 'b' : 'w', '投了');
+  }, [finishGame]);
 
   const offerDraw = useCallback(() => {
     if (finishedRef.current || !readyRef.current || drawOfferStateRef.current !== 'none') return;
@@ -509,8 +627,8 @@ export function useP2P(opts: UseP2POptions): P2PApi {
   const acceptRematch = useCallback(() => {
     if (!finishedRef.current || rematchStateRef.current !== 'received') return;
     roomRef.current?.sendRematch('accept');
-    restart();
-  }, [restart]);
+    restartWithOption(true);
+  }, [restartWithOption]);
 
   const declineRematch = useCallback(() => {
     if (rematchStateRef.current === 'received') {
@@ -569,9 +687,10 @@ export function useP2P(opts: UseP2POptions): P2PApi {
   );
 
   const close = useCallback(() => {
+    clearReconnectTimer();
     roomRef.current?.close();
     clockRef.current.dispose();
-  }, []);
+  }, [clearReconnectTimer]);
 
   return {
     ready,
@@ -581,6 +700,8 @@ export function useP2P(opts: UseP2POptions): P2PApi {
     peer,
     pingMs,
     myColor,
+    hostColor,
+    reconnectSecondsLeft,
     fen,
     displayFen,
     turn: liveTurn,
@@ -594,6 +715,8 @@ export function useP2P(opts: UseP2POptions): P2PApi {
     finished,
     finishedReason,
     chat,
+    unreadChat,
+    clearUnreadChat,
     sendChat,
     play: onMove,
     resign,

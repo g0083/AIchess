@@ -15,8 +15,15 @@ import { normaliseRoomCode } from '../p2p/roomCodes';
 
 const LS_KEY = 'chess.publicOrigin';
 
+export interface RelayConfig {
+  relays?: string[];
+  iceServers?: RTCIceServer[];
+}
+
 interface AppConfig {
   publicOrigin?: string;
+  relays?: string[];
+  iceServers?: RTCIceServer[];
 }
 
 declare global {
@@ -44,7 +51,7 @@ export function loadSiteConfig(): Promise<void> {
   loadPromise = fetch(url, { cache: 'no-cache' })
     .then((r) => (r.ok ? r.json() : null))
     .then((json: AppConfig | null) => {
-      if (json && typeof json.publicOrigin === 'string') {
+      if (json && typeof json === 'object') {
         window.__APP_CONFIG__ = { ...json };
       }
     })
@@ -52,6 +59,32 @@ export function loadSiteConfig(): Promise<void> {
       /* Offline or missing file: location.origin remains the fallback. */
     });
   return loadPromise;
+}
+
+/** Returns optional P2P relay and ICE server overrides from app-config.json. */
+export function getRelayConfig(): RelayConfig {
+  const cfg = globalThis.window?.__APP_CONFIG__;
+  if (!cfg) return {};
+
+  const relays = Array.isArray(cfg.relays)
+    ? cfg.relays
+        .filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+        .map((u) => u.trim())
+    : undefined;
+
+  const iceServers = Array.isArray(cfg.iceServers)
+    ? cfg.iceServers.filter(
+        (s): s is RTCIceServer =>
+          Boolean(s) &&
+          typeof s === 'object' &&
+          (typeof s.urls === 'string' || Array.isArray(s.urls)),
+      )
+    : undefined;
+
+  return {
+    ...(relays && relays.length > 0 ? { relays } : {}),
+    ...(iceServers && iceServers.length > 0 ? { iceServers } : {}),
+  };
 }
 
 /** Trailing slashes would produce a double slash in every join URL. */
