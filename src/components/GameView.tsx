@@ -4,12 +4,14 @@
  * AI, pass-and-play and analysis all render this with different props, which
  * is what keeps the responsive layout identical across all three.
  */
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { Board, toKey, type ShapeHint } from './Board';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Board, pieceDataUri, toKey, type ShapeHint } from './Board';
 import { Icon, ICONS } from './ui';
 import { formatClock } from '../chess/clock';
+import type { PieceRole } from '../chess/pieces';
 import { materialSummary, PIECE_JA, type Color, type PieceSymbol } from '../chess/rules';
 import type { SessionApi } from '../chess/session';
+import { playSound } from '../chess/sound';
 import { evalLabelJa, evalToRatio } from '../ai/stockfish';
 import { useSettings } from '../store/settings';
 import {
@@ -19,6 +21,15 @@ import {
   type MoveAdvice,
   type OpponentThreat,
 } from '../chess/coach';
+
+const SYMBOL_TO_ROLE: Record<PieceSymbol, PieceRole> = {
+  k: 'king',
+  q: 'queen',
+  r: 'rook',
+  b: 'bishop',
+  n: 'knight',
+  p: 'pawn',
+};
 
 export interface PlayerInfo {
   name: string;
@@ -39,17 +50,39 @@ export interface GameViewProps {
   actions?: ReactNode;
   showEval?: boolean;
   showClocks?: boolean;
+  allowHint?: boolean;
   hintArrow?: ShapeHint | null;
   banner?: ReactNode;
   onExit?: () => void;
   exitLabel?: string;
 }
 
+type ExtendedSession = SessionApi & {
+  displayFen?: string;
+  displayInCheck?: Color | boolean | null;
+  live?: boolean;
+};
+
 export function GameView(props: GameViewProps): React.JSX.Element {
   const { session, orientation, onFlip, white, black, youAre, panel, actions } = props;
   const { fen, turn, dests, lastMove, inCheck, result, play, evalCp, candidates } = session;
+  const extSession = session as ExtendedSession;
+  const displayFen = extSession.displayFen ?? fen;
+  const isLive = extSession.live ?? !session.viewing;
+  const rawDisplayInCheck = extSession.displayInCheck;
+  const displayInCheck: Color | null =
+    rawDisplayInCheck === undefined
+      ? inCheck
+      : typeof rawDisplayInCheck === 'boolean'
+        ? rawDisplayInCheck
+          ? ((displayFen.split(' ')[1] as Color | undefined) ?? turn)
+          : null
+        : rawDisplayInCheck;
+
   const showEval = props.showEval ?? false;
   const showClocks = props.showClocks ?? true;
+  const allowHint = props.allowHint ?? true;
+  const theme = useSettings((s) => s.theme);
   const hintLevel = useSettings((s) => s.ai.hintLevel);
   const highlightLastMove = useSettings((s) => s.highlightLastMove);
   const coachExplanation = useSettings((s) => s.coachExplanation);
@@ -57,33 +90,132 @@ export function GameView(props: GameViewProps): React.JSX.Element {
   const highlightHanging = useSettings((s) => s.highlightHanging);
 
   const [manualHintOpen, setManualHintOpen] = useState(false);
+  const [hintLoading, setHintLoading] = useState(false);
+  const analysedFenRef = useRef<string | null>(null);
 
-  const interactive = !result.over && (youAre === null || turn === youAre);
+  const interactive = !result.over && isLive && (youAre === null || turn === youAre);
   const summary = useMemo(() => materialSummary(session.moves), [session.moves]);
+  const whiteAdv = summary.balance > 0 ? summary.balance : 0;
+  const blackAdv = summary.balance < 0 ? -summary.balance : 0;
+
+  // Keyboard shortcuts for move navigation and board flip
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+        const ce = target.getAttribute?.('contenteditable');
+        if (target.isContentEditable || ce === '' || ce === 'true') return;
+      }
+
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        session.setCursor(Math.max(0, session.cursor - 1));
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        session.setCursor(Math.min(session.moves.length, session.cursor + 1));
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        session.setCursor(0);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        session.setCursor(session.moves.length);
+      } else if (e.key === 'f' || e.key === 'F') {
+        e.preventDefault();
+        onFlip();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [session.cursor, session.moves.length, session.setCursor, onFlip]);
+
+  // Sound effects on move count increase or game end
+  const prevMoveCountRef = useRef(session.moves.length);
+  const prevOverRef = useRef(result.over);
+  useEffect(() => {
+    const prevCount = prevMoveCountRef.current;
+    const prevOver = prevOverRef.current;
+    const currCount = session.moves.length;
+    prevMoveCountRef.current = currCount;
+    prevOverRef.current = result.over;
+
+    if (result.over && !prevOver) {
+      playSound('end');
+      return;
+    }
+    if (currCount > prevCount) {
+      const last = session.moves[currCount - 1];
+      if (!last) return;
+      if (last.san.includes('+') || last.san.includes('#')) {
+        playSound('check');
+      } else if (last.castle) {
+        playSound('castle');
+      } else if (last.captured) {
+        playSound('capture');
+      } else {
+        playSound('move');
+      }
+    }
+  }, [session.moves, result.over]);
+
+  const requestHint = useCallback(() => {
+    if (!allowHint || result.over || !isLive || session.engineThinking) return;
+    if (candidates.length > 0 || analysedFenRef.current === fen) return;
+    analysedFenRef.current = fen;
+    setHintLoading(true);
+    void session
+      .analyse()
+      .catch(() => {
+        if (analysedFenRef.current === fen) analysedFenRef.current = null;
+      })
+      .finally(() => setHintLoading(false));
+  }, [allowHint, result.over, isLive, session, candidates.length, fen]);
+
+  useEffect(() => {
+    analysedFenRef.current = null;
+  }, [fen]);
+
+  useEffect(() => {
+    if (!allowHint || result.over || !isLive) return;
+    if (hintLevel >= 2 && candidates.length === 0 && !session.engineThinking && interactive) {
+      requestHint();
+    }
+  }, [
+    allowHint,
+    hintLevel,
+    candidates.length,
+    result.over,
+    isLive,
+    session.engineThinking,
+    interactive,
+    requestHint,
+  ]);
 
   // AI coach advice for the best move
   const coachAdvice: MoveAdvice | null = useMemo(() => {
-    if (!candidates || candidates.length === 0) return null;
+    if (!allowHint || !candidates || candidates.length === 0) return null;
     return explainMove(fen, candidates[0].uci);
-  }, [fen, candidates]);
+  }, [allowHint, fen, candidates]);
 
   // Opponent threat detection
   const threat: OpponentThreat | null = useMemo(() => {
-    if (!showThreats || result.over) return null;
+    if (!showThreats || result.over || !isLive) return null;
     return explainOpponentThreat(
       fen,
       lastMove ? { from: lastMove[0], to: lastMove[1] } : undefined,
     );
-  }, [fen, lastMove, showThreats, result.over]);
+  }, [fen, lastMove, showThreats, result.over, isLive]);
 
   // Hanging friendly pieces
   const hangingSquares = useMemo(() => {
-    if (!highlightHanging || result.over) return [];
+    if (!highlightHanging || result.over || !isLive) return [];
     const mySide = youAre ?? turn ?? 'w';
     return detectHangingPieces(fen, mySide);
-  }, [fen, highlightHanging, youAre, turn, result.over]);
+  }, [fen, highlightHanging, youAre, turn, result.over, isLive]);
 
-  const shouldShowHint = hintLevel >= 2 || manualHintOpen;
+  const shouldShowHint = allowHint && isLive && (hintLevel >= 2 || manualHintOpen);
 
   const hintArrow: ShapeHint | null = useMemo(() => {
     if (props.hintArrow) return props.hintArrow;
@@ -119,6 +251,8 @@ export function GameView(props: GameViewProps): React.JSX.Element {
               you={youAre === 'b'}
               clock={showClocks ? session.readClock('b') : null}
               summary={summary.black}
+              advantage={blackAdv}
+              theme={theme}
               onSave={session.saveByoyomi}
             />
             <PlayerCard
@@ -128,6 +262,8 @@ export function GameView(props: GameViewProps): React.JSX.Element {
               you={youAre === 'w'}
               clock={showClocks ? session.readClock('w') : null}
               summary={summary.white}
+              advantage={whiteAdv}
+              theme={theme}
               onSave={session.saveByoyomi}
             />
           </>
@@ -140,6 +276,8 @@ export function GameView(props: GameViewProps): React.JSX.Element {
               you={youAre === 'w'}
               clock={showClocks ? session.readClock('w') : null}
               summary={summary.white}
+              advantage={whiteAdv}
+              theme={theme}
               onSave={session.saveByoyomi}
             />
             <PlayerCard
@@ -149,6 +287,8 @@ export function GameView(props: GameViewProps): React.JSX.Element {
               you={youAre === 'b'}
               clock={showClocks ? session.readClock('b') : null}
               summary={summary.black}
+              advantage={blackAdv}
+              theme={theme}
               onSave={session.saveByoyomi}
             />
           </>
@@ -159,12 +299,12 @@ export function GameView(props: GameViewProps): React.JSX.Element {
         <div className="board-col">
           {showEval ? <EvalBar evalCp={evalCp} /> : null}
           <Board
-            fen={fen}
+            fen={displayFen}
             turn={interactive ? turn : null}
             orientation={orientation}
             dests={dests}
             lastMove={highlightLastMove && lastMove ? lastMove : undefined}
-            check={inCheck}
+            check={displayInCheck}
             shapes={boardShapes}
             viewOnly={!interactive}
             onMove={(from, to, promo) => play(from, to, promo)}
@@ -174,6 +314,16 @@ export function GameView(props: GameViewProps): React.JSX.Element {
 
       <div className="game-shell__side">
         {props.banner}
+
+        {!isLive ? (
+          <button
+            type="button"
+            className="btn btn--sm btn--primary"
+            onClick={() => session.setCursor(session.moves.length)}
+          >
+            最新局面に戻る
+          </button>
+        ) : null}
 
         {threat ? (
           <div className={`card card--pad threat-card threat-card--${threat.type}`}>
@@ -185,7 +335,7 @@ export function GameView(props: GameViewProps): React.JSX.Element {
           </div>
         ) : null}
 
-        {coachExplanation && (shouldShowHint || manualHintOpen) && coachAdvice ? (
+        {coachExplanation && shouldShowHint && coachAdvice ? (
           <div className="card card--pad coach-card">
             <div className="coach-card__head">
               <span className="badge badge--brass">AIコーチのアドバイス</span>
@@ -204,21 +354,31 @@ export function GameView(props: GameViewProps): React.JSX.Element {
         ) : null}
         {actions}
         <div className="board-tools board-tools--sub">
-          <button
-            className={`btn btn--sm${manualHintOpen ? ' btn--primary' : ' btn--ghost'}`}
-            onClick={() => setManualHintOpen((o) => !o)}
-            title="次の一手と狙いの解説を表示します"
-          >
-            <Icon path={ICONS.info} size={15} />
-            {manualHintOpen ? 'ヒントを閉じる' : 'AIヒント'}
-          </button>
-          <button className="btn btn--sm btn--ghost" onClick={onFlip}>
+          {allowHint ? (
+            <button
+              type="button"
+              className={`btn btn--sm${manualHintOpen ? ' btn--primary' : ' btn--ghost'}`}
+              onClick={() => {
+                const next = !manualHintOpen;
+                setManualHintOpen(next);
+                if (next && candidates.length === 0) {
+                  requestHint();
+                }
+              }}
+              disabled={hintLoading || !isLive || result.over}
+              title="次の一手と狙いの解説を表示します"
+            >
+              <Icon path={ICONS.info} size={15} />
+              {hintLoading ? '解析中...' : manualHintOpen ? 'ヒントを閉じる' : 'AIヒント'}
+            </button>
+          ) : null}
+          <button type="button" className="btn btn--sm btn--ghost" onClick={onFlip}>
             <Icon path={ICONS.flip} size={15} />
             反転
           </button>
-          <CopyFenButton fen={fen} />
+          <CopyFenButton fen={displayFen} />
           {props.onExit ? (
-            <button className="btn btn--sm btn--ghost" onClick={props.onExit}>
+            <button type="button" className="btn btn--sm btn--ghost" onClick={props.onExit}>
               {props.exitLabel ?? 'やめる'}
             </button>
           ) : null}
@@ -240,6 +400,8 @@ function PlayerCard({
   you,
   clock,
   summary,
+  advantage,
+  theme,
   onSave,
 }: {
   info: PlayerInfo;
@@ -248,17 +410,13 @@ function PlayerCard({
   you: boolean;
   clock: { remaining: number; periodsLeft: number; canSave: boolean; flagged: boolean } | null;
   summary: { role: PieceSymbol; count: number }[];
+  advantage: number;
+  theme: string;
   onSave: () => void;
 }): React.JSX.Element {
-  // Re-render so the clock keeps ticking; the Clock class banks elapsed time.
-  const [, setTick] = useState(0);
-  useEffect(() => {
-    const id = setInterval(() => setTick((n) => n + 1), 250);
-    return () => clearInterval(id);
-  }, []);
-
   const low = clock !== null && Number.isFinite(clock.remaining) && clock.remaining < 30_000;
   const initial = [...info.name][0] ?? '?';
+  const capturedColor = side === 'w' ? 'black' : 'white';
 
   return (
     <div className={`player-card${active ? ' player-card--active' : ''}`}>
@@ -275,9 +433,25 @@ function PlayerCard({
           ) : null}
         </span>
         {info.sub ? <span className="player-card__sub">{info.sub}</span> : null}
-        {summary.length > 0 ? (
-          <span className="player-card__sub">
-            {summary.map((s) => `${PIECE_JA[s.role].slice(0, 3)}×${s.count}`).join(' ')}
+        {summary.length > 0 || advantage > 0 ? (
+          <span className="player-card__captured" aria-label="獲得駒">
+            {summary.map((s) => (
+              <span
+                key={s.role}
+                className="captured-piece"
+                title={`${PIECE_JA[s.role]} ${s.count}`}
+              >
+                <img
+                  className="captured-piece__icon"
+                  src={pieceDataUri(SYMBOL_TO_ROLE[s.role], capturedColor, theme)}
+                  alt={PIECE_JA[s.role]}
+                  width={17}
+                  height={17}
+                />
+                <span className="captured-piece__count">×{s.count}</span>
+              </span>
+            ))}
+            {advantage > 0 ? <span className="captured-adv num">+{advantage}</span> : null}
           </span>
         ) : null}
       </span>
@@ -315,6 +489,7 @@ function CopyFenButton({ fen }: { fen: string }): React.JSX.Element {
   const [done, setDone] = useState(false);
   return (
     <button
+      type="button"
       className="btn btn--sm"
       onClick={async () => {
         try {
@@ -331,4 +506,3 @@ function CopyFenButton({ fen }: { fen: string }): React.JSX.Element {
     </button>
   );
 }
-

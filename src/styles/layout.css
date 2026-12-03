@@ -200,13 +200,16 @@
   background: var(--ink-soft);
   box-shadow: var(--shadow-1);
 }
-.avatar--white {
+.avatar--white,
+.avatar--w {
   background: linear-gradient(160deg, #8a7a5e, #5d5040);
 }
-.avatar--black {
+.avatar--black,
+.avatar--b {
   background: linear-gradient(160deg, #3b342b, #191510);
 }
-.avatar--dark {
+.avatar--dark,
+.avatar--you {
   background: linear-gradient(160deg, var(--brass), var(--brass-deep));
 }
 
@@ -227,6 +230,39 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.player-card__captured {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
+  font-size: var(--fs-xs);
+  color: var(--ink-soft);
+}
+.captured-piece {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+}
+.captured-piece__icon {
+  width: 17px;
+  height: 17px;
+  display: block;
+  flex: none;
+}
+.captured-piece__count {
+  font-family: var(--font-num);
+  font-size: 11px;
+  line-height: 1;
+  color: var(--ink-faint);
+}
+.captured-adv {
+  font-family: var(--font-num);
+  font-size: var(--fs-xs);
+  font-weight: 700;
+  color: var(--brass-deep);
+  margin-left: 2px;
 }
 
 /* --- clocks -------------------------------------------------------------- */
@@ -274,6 +310,7 @@
   gap: 1px;
   font-size: var(--fs-sm);
   min-height: 0;
+  max-height: 240px;
   overflow-y: auto;
 }
 .movelist__row {
@@ -472,7 +509,7 @@
 }
 
 /* 3. Mobile Portrait (< 768px) */
-@media (max-width: 767.98px) and (orientation: portrait) {
+@media (max-width: 767.98px) {
   .game-shell {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
@@ -568,8 +605,11 @@
   .game-shell {
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(240px, 320px);
-    grid-template-areas: 'board panel';
-    gap: var(--sp-2);
+    grid-template-rows: auto minmax(0, 1fr);
+    grid-template-areas:
+      'board players'
+      'board panel';
+    gap: var(--sp-1) var(--sp-2);
     padding: var(--sp-1) var(--sp-2);
     align-items: stretch;
     height: 100%;
@@ -577,6 +617,25 @@
     overflow: hidden;
   }
   .game-shell__players {
+    grid-area: players;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: var(--sp-1);
+    min-width: 0;
+  }
+  .game-shell__players .player-card {
+    padding: 4px 6px;
+    gap: 4px;
+  }
+  .game-shell__players .avatar {
+    width: 24px;
+    height: 24px;
+    font-size: 0.75rem;
+  }
+  .game-shell__players .player-card__name {
+    font-size: var(--fs-xs);
+  }
+  .game-shell__players .player-card__sub {
     display: none;
   }
   .game-shell__board {

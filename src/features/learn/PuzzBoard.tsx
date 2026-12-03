@@ -2,7 +2,7 @@
  * Puzzle trainer: one position at a time, three-tier hints, and an SRS review
  * schedule so solved puzzles come back before they are forgotten.
  */
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Chess } from 'chess.js';
 import { Board } from '../../components/Board';
 import { Icon, ICONS } from '../../components/ui';
@@ -12,6 +12,15 @@ import type { Color } from '../../chess/rules';
 import { explainPuzzleBlunder } from '../../chess/coach';
 
 type Verdict = 'idle' | 'correct' | 'wrong';
+
+function sideToMove(fen?: string): Color {
+  if (!fen) return 'w';
+  try {
+    return new Chess(fen).turn();
+  } catch {
+    return 'w';
+  }
+}
 
 export function PuzzBoard({
   puzzles,
@@ -24,9 +33,21 @@ export function PuzzBoard({
   const [verdict, setVerdict] = useState<Verdict>('idle');
   const [wrongReason, setWrongReason] = useState<string>('');
   const [hintLevel, setHintLevel] = useState(0);
-  const [orientation, setOrientation] = useState<Color>('w');
+  const [orientation, setOrientation] = useState<Color>(() => sideToMove(puzzles[0]?.fen));
   const [solved, setSolved] = useState<Record<string, boolean>>({});
   const [startedAt, setStartedAt] = useState(() => Date.now());
+  const [plyIndex, setPlyIndex] = useState(0);
+  const [replaying, setReplaying] = useState(false);
+
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearTimer = () => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  };
+
+  useEffect(() => () => clearTimer(), []);
 
   const recordPuzzle = useProgress((s) => s.recordPuzzle);
   const rateCard = useProgress((s) => s.rateCard);
@@ -56,7 +77,7 @@ export function PuzzBoard({
   }, [currentFen]);
 
   const dests = useMemo(() => {
-    if (verdict === 'correct') return {};
+    if (verdict === 'correct' || replaying) return {};
     try {
       const c = new Chess(currentFen);
       const out: Record<string, string[]> = {};
@@ -65,34 +86,52 @@ export function PuzzBoard({
     } catch {
       return {};
     }
-  }, [currentFen, verdict]);
+  }, [currentFen, verdict, replaying]);
 
   if (!puzzle) {
     return <div className="empty">問題がありません。</div>;
   }
 
   const next = () => {
+    clearTimer();
     const nextIdx = (index + 1) % puzzles.length;
+    const nextPuzzle = puzzles[nextIdx];
     setIndex(nextIdx);
     setVerdict('idle');
     setWrongReason('');
     setHintLevel(0);
+    setPlyIndex(0);
+    setReplaying(false);
     setStartedAt(Date.now());
     setLastMove(undefined);
+    setOrientation(sideToMove(nextPuzzle.fen));
     try {
-      setCurrentFen(new Chess(puzzles[nextIdx].fen).fen());
+      setCurrentFen(new Chess(nextPuzzle.fen).fen());
     } catch {
-      setCurrentFen(puzzles[nextIdx].fen);
+      setCurrentFen(nextPuzzle.fen);
     }
   };
 
   const again = () => {
+    clearTimer();
     setCurrentFen(baseFen);
     setVerdict('idle');
     setWrongReason('');
     setHintLevel(0);
+    setPlyIndex(0);
+    setReplaying(false);
     setStartedAt(Date.now());
     setLastMove(undefined);
+    setOrientation(sideToMove(puzzle.fen));
+  };
+
+  const markSolved = (elapsed: number) => {
+    setVerdict('correct');
+    setWrongReason('');
+    setReplaying(false);
+    setSolved((s) => ({ ...s, [puzzle.id]: true }));
+    recordPuzzle(puzzle.id, true, elapsed, puzzle.rating);
+    rateCard(puzzle.id, elapsed < 10_000 ? 'easy' : 'good');
   };
 
   return (
@@ -115,8 +154,8 @@ export function PuzzBoard({
           </span>
         </div>
         {verdict === 'wrong' ? (
-          <div className="coach-card" style={{ marginTop: 'var(--sp-2)', borderColor: 'var(--col-danger)' }}>
-            <div className="coach-card__title" style={{ color: 'var(--col-danger)' }}>
+          <div className="coach-card" style={{ marginTop: 'var(--sp-2)', borderColor: 'var(--danger)' }}>
+            <div className="coach-card__title" style={{ color: 'var(--danger)' }}>
               不正解です
             </div>
             <p className="coach-card__text" style={{ margin: 0 }}>
@@ -135,37 +174,64 @@ export function PuzzBoard({
       <div className="board-col" style={{ justifyContent: 'center' }}>
         <Board
           fen={currentFen}
-          turn={verdict === 'correct' ? null : turn}
+          turn={verdict === 'correct' || replaying ? null : turn}
           orientation={orientation}
           dests={dests}
           lastMove={lastMove}
-          viewOnly={verdict === 'correct'}
+          viewOnly={verdict === 'correct' || replaying}
           onMove={(from, to, promo) => {
+            if (verdict === 'correct' || replaying) return;
             const c = new Chess(currentFen);
             const moveCandidates = c.moves({ verbose: true }).filter((m) => m.from === from && m.to === to);
             if (moveCandidates.length === 0) return;
             const legal = (promo ? moveCandidates.find((m) => m.promotion === promo) : undefined) ?? moveCandidates[0];
             const mv = c.move({ from, to, promotion: legal.promotion });
             if (!mv) return;
-            const correct = puzzle.solution[0] === mv.san;
+
+            const expected = puzzle.solution[plyIndex];
+            const isAlt = plyIndex === 0 && (puzzle.altSolutions?.includes(mv.san) ?? false);
+            const correct = expected === mv.san || isAlt;
             const elapsed = Date.now() - startedAt;
             setLastMove([from, to]);
+
             if (correct) {
+              clearTimer();
               setCurrentFen(c.fen());
-              setVerdict('correct');
-              setWrongReason('');
-              setSolved((s) => ({ ...s, [puzzle.id]: true }));
-              recordPuzzle(puzzle.id, true, elapsed);
-              rateCard(puzzle.id, elapsed < 10_000 ? 'easy' : 'good');
+              if (isAlt || plyIndex + 1 >= puzzle.solution.length) {
+                markSolved(elapsed);
+              } else {
+                const replySan = puzzle.solution[plyIndex + 1];
+                setVerdict('idle');
+                setWrongReason('');
+                setReplaying(true);
+                timerRef.current = setTimeout(() => {
+                  timerRef.current = null;
+                  const reply = c.move(replySan);
+                  if (reply) {
+                    setCurrentFen(c.fen());
+                    setLastMove([reply.from, reply.to]);
+                  }
+                  const nextPly = plyIndex + 2;
+                  if (nextPly >= puzzle.solution.length) {
+                    markSolved(Date.now() - startedAt);
+                  } else {
+                    setPlyIndex(nextPly);
+                    setReplaying(false);
+                  }
+                }, 350);
+              }
             } else {
-              const reason = explainPuzzleBlunder(currentFen, mv.san, puzzle.solution[0]);
+              const snapFen = currentFen;
+              const reason = explainPuzzleBlunder(currentFen, mv.san, expected);
               setWrongReason(reason);
               setCurrentFen(c.fen());
               setVerdict('wrong');
-              recordPuzzle(puzzle.id, false, elapsed);
+              recordPuzzle(puzzle.id, false, elapsed, puzzle.rating);
               rateCard(puzzle.id, 'again');
-              setTimeout(() => {
-                setCurrentFen(baseFen);
+              clearTimer();
+              timerRef.current = setTimeout(() => {
+                timerRef.current = null;
+                setCurrentFen(snapFen);
                 setLastMove(undefined);
               }, 700);
             }

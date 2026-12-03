@@ -3,7 +3,8 @@
  * schedule. Persisted to IndexedDB because the SRS table grows over time.
  */
 import { create } from 'zustand';
-import { idbGet, idbSet } from './persist';
+import { idbDel, idbGet, idbSet } from './persist';
+import { LESSONS } from '../content/lessons';
 
 export type SrsResult = 'again' | 'hard' | 'good' | 'easy';
 
@@ -44,16 +45,20 @@ export interface ProgressState {
   achievements: string[];
   daily: Record<string, { solved: number; date: string }>;
   gamesToday: number;
+  gamesDay: string;
+  totalGames: number;
 
   hydrate: () => Promise<void>;
   touch: () => void;
-  recordPuzzle: (id: string, correct: boolean, ms: number) => void;
+  recordPuzzle: (id: string, correct: boolean, ms: number, puzzleRating?: number) => void;
   rateCard: (id: string, result: SrsResult) => void;
   markLesson: (id: string) => void;
   passClassTest: (level: number, score: number) => void;
   setOpeningMastery: (id: string, v: number) => void;
   grantAchievement: (id: string) => boolean;
   addGame: () => void;
+  updateAiRating: (rating: number) => void;
+  reset: () => Promise<void>;
 }
 
 const KEY = 'progress';
@@ -65,11 +70,13 @@ export function glickoLite(
   deviation: number,
   correct: boolean,
   ms: number,
+  puzzleRating = START_RATING,
 ): { rating: number; deviation: number } {
-  const speed = Math.max(-40, Math.min(40, (60_000 - ms) / 2000));
+  const speed = Math.max(0, Math.min(12, (60_000 - ms) / 5000));
   const k = 32 / (1 + deviation / 120);
-  const expected = 1 / (1 + Math.pow(10, -rating / 400));
-  const delta = k * ((correct ? 1 : 0) - expected) + (correct ? speed : -speed);
+  const expected = 1 / (1 + 10 ** ((puzzleRating - rating) / 400));
+  const baseDelta = k * ((correct ? 1 : 0) - expected);
+  const delta = correct ? baseDelta + speed : Math.min(0, baseDelta);
   return {
     rating: Math.round(Math.max(600, Math.min(2600, rating + delta))),
     deviation: Math.round(Math.max(30, deviation * 0.985)),
@@ -132,6 +139,8 @@ interface Persisted {
   achievements: string[];
   daily: Record<string, { solved: number; date: string }>;
   gamesToday: number;
+  gamesDay: string;
+  totalGames: number;
 }
 
 const INITIAL: Persisted & { loaded: boolean } = {
@@ -149,9 +158,12 @@ const INITIAL: Persisted & { loaded: boolean } = {
   achievements: [],
   daily: {},
   gamesToday: 0,
+  gamesDay: '',
+  totalGames: 0,
 };
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
+let hydratePromise: Promise<void> | null = null;
 
 /** Debounced write-behind; IndexedDB is too slow to hit on every keystroke. */
 function scheduleSave(): void {
@@ -173,6 +185,8 @@ function scheduleSave(): void {
       achievements: c.achievements,
       daily: c.daily,
       gamesToday: c.gamesToday,
+      gamesDay: c.gamesDay,
+      totalGames: c.totalGames,
     });
   }, 400);
 }
@@ -181,31 +195,59 @@ export const useProgress = create<ProgressState>()((set, get) => ({
   ...INITIAL,
 
   hydrate: async () => {
-    const saved = await idbGet<Persisted>(KEY, INITIAL);
-    set({ ...saved, loaded: true });
+    if (get().loaded) return;
+    if (hydratePromise) return hydratePromise;
+    hydratePromise = (async () => {
+      const saved = await idbGet<Partial<Persisted>>(KEY, INITIAL);
+      set({ ...INITIAL, ...saved, loaded: true });
+    })().finally(() => {
+      hydratePromise = null;
+    });
+    return hydratePromise;
   },
 
   touch: () => {
     const today = todayKey();
     const { lastActiveDay, streak } = get();
-    if (lastActiveDay === today) return;
+    if (lastActiveDay === today) {
+      if (streak >= 3) {
+        get().grantAchievement('streak-3');
+      }
+      return;
+    }
     const next = daysBetween(lastActiveDay, today) === 1 ? streak + 1 : 1;
     set({ lastActiveDay: today, streak: next });
+    if (next >= 3) {
+      get().grantAchievement('streak-3');
+    }
     scheduleSave();
   },
 
-  recordPuzzle: (_id, correct, ms) => {
+  recordPuzzle: (_id, correct, ms, puzzleRating = START_RATING) => {
     const cur = get();
-    const { rating, deviation } = glickoLite(cur.puzzleRating, cur.puzzleDeviation, correct, ms);
+    const { rating, deviation } = glickoLite(
+      cur.puzzleRating,
+      cur.puzzleDeviation,
+      correct,
+      ms,
+      puzzleRating,
+    );
     const today = todayKey();
     const entry = cur.daily[today] ?? { solved: 0, date: today };
+    const daily = correct
+      ? { ...cur.daily, [today]: { solved: entry.solved + 1, date: today } }
+      : cur.daily;
     set({
       puzzleRating: rating,
       puzzleDeviation: deviation,
-      daily: { ...cur.daily, [today]: { solved: entry.solved + 1, date: today } },
+      daily,
     });
     if (correct) {
       get().grantAchievement('first-puzzle');
+      const totalSolved = Object.values(daily).reduce((sum, d) => sum + d.solved, 0);
+      if (totalSolved >= 20) {
+        get().grantAchievement('puzzles-20');
+      }
     }
     scheduleSave();
     get().touch();
@@ -219,9 +261,22 @@ export const useProgress = create<ProgressState>()((set, get) => ({
   },
 
   markLesson: (id) => {
-    if (get().lessons[id]) return;
-    const lessons = { ...get().lessons, [id]: true };
-    set({ lessons });
+    const cur = get();
+    if (cur.lessons[id]) return;
+    const lessons = { ...cur.lessons, [id]: true };
+    let unlockedClass = cur.unlockedClass;
+    const lesson = LESSONS.find((l) => l.id === id);
+    if (lesson) {
+      const classLessons = LESSONS.filter((l) => l.classLevel === lesson.classLevel);
+      if (classLessons.length > 0 && classLessons.every((l) => lessons[l.id])) {
+        unlockedClass = Math.max(unlockedClass, Math.min(8, lesson.classLevel + 1));
+      }
+    }
+    set({ lessons, unlockedClass });
+    get().grantAchievement('first-lesson');
+    if (unlockedClass > cur.unlockedClass || unlockedClass >= 1) {
+      get().grantAchievement('class-clear');
+    }
     scheduleSave();
     get().touch();
   },
@@ -230,13 +285,22 @@ export const useProgress = create<ProgressState>()((set, get) => ({
     const classTests = { ...get().classTests, [level]: { passed: true, score } };
     const unlockedClass = Math.max(get().unlockedClass, Math.min(8, level + 1));
     set({ classTests, unlockedClass });
+    if (unlockedClass >= 1) {
+      get().grantAchievement('class-clear');
+    }
     scheduleSave();
   },
 
   setOpeningMastery: (id, v) => {
-    const openings = { ...get().openings, [id]: Math.max(get().openings[id] ?? 0, v) };
+    const clamped = Math.max(0, Math.min(1, v));
+    const nextVal = Math.max(get().openings[id] ?? 0, clamped);
+    const openings = { ...get().openings, [id]: nextVal };
     set({ openings });
+    if (nextVal >= 0.8) {
+      get().grantAchievement('opening-master');
+    }
     scheduleSave();
+    get().touch();
   },
 
   grantAchievement: (id) => {
@@ -248,14 +312,30 @@ export const useProgress = create<ProgressState>()((set, get) => ({
   },
 
   addGame: () => {
-    const nextToday = get().gamesToday + 1;
-    set({ gamesToday: nextToday });
+    const today = todayKey();
     const cur = get();
-    const totalDaily = Object.values(cur.daily).reduce((a, d) => a + (d.solved ?? 0), 0);
-    if (nextToday >= 10 || (nextToday + totalDaily) >= 10) {
+    const nextToday = cur.gamesDay === today ? cur.gamesToday + 1 : 1;
+    const nextTotal = cur.totalGames + 1;
+    set({ gamesToday: nextToday, gamesDay: today, totalGames: nextTotal });
+    if (nextTotal >= 10) {
       get().grantAchievement('ten-games');
     }
     scheduleSave();
+  },
+
+  updateAiRating: (rating) => {
+    set({ aiRating: Math.round(Math.max(600, Math.min(2600, rating))) });
+    scheduleSave();
+  },
+
+  reset: async () => {
+    if (saveTimer !== null) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    hydratePromise = null;
+    set({ ...INITIAL, loaded: true });
+    await idbDel(KEY);
   },
 }));
 

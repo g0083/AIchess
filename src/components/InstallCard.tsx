@@ -83,7 +83,7 @@ export function InstallCard(): React.JSX.Element | null {
         ホーム画面に追加する
       </h2>
       <ol className="prose" style={{ paddingLeft: '1.3em', margin: 0 }}>
-        <li>Safari で分享（共有）ボタンをタップします。</li>
+        <li>Safari で共有ボタンをタップします。</li>
         <li>「ホーム画面に追加」を選びます。</li>
         <li>追加するとオフラインでも起動できます。</li>
       </ol>

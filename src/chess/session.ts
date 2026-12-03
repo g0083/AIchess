@@ -15,7 +15,7 @@ import {
 } from './rules';
 import { Engine, type SearchInfo } from '../ai/stockfish';
 import { buildCandidates, chooseMove, minimumThinkMs, type Candidate } from '../ai/opponent';
-import { effectiveSpec, type AiConfig } from '../ai/profile';
+import { effectiveSpec, type AiConfig, type EngineVariant } from '../ai/profile';
 
 export type MoveGrade = 'best' | 'good' | 'inaccuracy' | 'mistake' | 'blunder';
 
@@ -56,14 +56,18 @@ function sleep(ms: number): Promise<void> {
 
 export function useSession(opts: SessionOptions) {
   const chessRef = useRef(new Chess(opts.fen ?? START));
+  const startFenRef = useRef(chessRef.current.fen());
   const [clockInstance, setClockInstance] = useState<Clock | null>(() =>
     opts.clock ? new Clock(opts.clock) : null,
   );
   const clockRef = useRef<Clock | null>(clockInstance);
   clockRef.current = clockInstance;
   const engineRef = useRef<Engine | null>(null);
+  const engineInitRef = useRef<{ variant: EngineVariant; promise: Promise<Engine> } | null>(null);
   const agreedRef = useRef<{ draw?: boolean; resignedBy?: Color; timeoutBy?: Color }>({});
   const busyRef = useRef(false);
+  const generationRef = useRef(0);
+  const pausedForEngineRef = useRef(false);
 
   const [fen, setFen] = useState(chessRef.current.fen());
   const [moves, setMoves] = useState<GradedMove[]>([]);
@@ -98,6 +102,7 @@ export function useSession(opts: SessionOptions) {
 
   useEffect(
     () => () => {
+      generationRef.current += 1;
       engineRef.current?.quit();
       clockRef.current?.dispose();
     },
@@ -107,6 +112,15 @@ export function useSession(opts: SessionOptions) {
   const turn = chessRef.current.turn();
   const live = cursor === moves.length;
   const inCheck: Color | null = chessRef.current.inCheck() ? turn : null;
+
+  const displayFen = cursor === 0 ? startFenRef.current : (moves[cursor - 1]?.fen ?? fen);
+  const displayInCheck = useMemo(() => {
+    try {
+      return new Chess(displayFen).inCheck();
+    } catch {
+      return false;
+    }
+  }, [displayFen]);
 
   /** Legal destinations for the side to move, keyed by origin square. */
   const dests = useMemo(() => {
@@ -176,19 +190,67 @@ export function useSession(opts: SessionOptions) {
   );
 
   const undo = useCallback(() => {
+    if (movesRef.current.length === 0) return;
+    generationRef.current += 1;
+    engineRef.current?.stop();
     chessRef.current.undo();
     movesRef.current = movesRef.current.slice(0, -1);
     setMoves(movesRef.current);
     setFen(chessRef.current.fen());
-    setCursor((n) => Math.max(0, n - 1));
+    setCursor(movesRef.current.length);
     agreedRef.current = {};
     setResult({ over: false });
     setEvalCp(null);
+    setCandidates([]);
+    const clock = clockRef.current;
+    if (clock) {
+      if (clock.runningSide() !== null) {
+        clock.turn(chessRef.current.turn());
+      } else if (pausedForEngineRef.current) {
+        pausedForEngineRef.current = false;
+        clock.resume(chessRef.current.turn());
+      }
+      setClockTick((n) => n + 1);
+    }
   }, []);
+
+  /** AI-aware takeback: undo 2 plies on the human's turn, or stop and undo 1 ply on the AI's turn. */
+  const takeback = useCallback(() => {
+    if (movesRef.current.length === 0) return;
+    generationRef.current += 1;
+    engineRef.current?.stop();
+    const isHumanTurn = chessRef.current.turn() === humanColor;
+    const plies = ai ? (isHumanTurn ? Math.min(2, movesRef.current.length) : 1) : 1;
+    for (let i = 0; i < plies; i++) {
+      chessRef.current.undo();
+    }
+    movesRef.current = movesRef.current.slice(0, -plies);
+    setMoves(movesRef.current);
+    setFen(chessRef.current.fen());
+    setCursor(movesRef.current.length);
+    agreedRef.current = {};
+    setResult({ over: false });
+    setEvalCp(null);
+    setCandidates([]);
+    const clock = clockRef.current;
+    if (clock) {
+      if (clock.runningSide() !== null) {
+        clock.turn(chessRef.current.turn());
+      } else if (pausedForEngineRef.current) {
+        pausedForEngineRef.current = false;
+        clock.resume(chessRef.current.turn());
+      }
+      setClockTick((n) => n + 1);
+    }
+  }, [ai, humanColor]);
 
   const reset = useCallback(
     (newFen?: string) => {
+      generationRef.current += 1;
+      engineRef.current?.stop();
+      pausedForEngineRef.current = false;
       chessRef.current = new Chess(newFen ?? START);
+      startFenRef.current = chessRef.current.fen();
       agreedRef.current = {};
       movesRef.current = [];
       setMoves([]);
@@ -209,6 +271,9 @@ export function useSession(opts: SessionOptions) {
 
   const endByAgreement = useCallback(
     (patch: { draw?: boolean; resignedBy?: Color; timeoutBy?: Color }) => {
+      generationRef.current += 1;
+      engineRef.current?.stop();
+      pausedForEngineRef.current = false;
       agreedRef.current = patch;
       const r = positionResult(chessRef.current, patch);
       setResult(r);
@@ -219,7 +284,7 @@ export function useSession(opts: SessionOptions) {
   );
 
   const resign = useCallback(
-    () => endByAgreement({ resignedBy: chessRef.current.turn() }),
+    (by?: Color) => endByAgreement({ resignedBy: by ?? chessRef.current.turn() }),
     [endByAgreement],
   );
   const offerDraw = useCallback(() => endByAgreement({ draw: true }), [endByAgreement]);
@@ -233,18 +298,45 @@ export function useSession(opts: SessionOptions) {
 
   // --- engine -------------------------------------------------------------
   const ensureEngine = useCallback(async () => {
-    if (engineRef.current?.status.ready) return engineRef.current;
+    const desiredVariant: EngineVariant = ai?.engine ?? 'lite';
+    if (
+      engineRef.current &&
+      !engineRef.current.isDisposed &&
+      engineRef.current.status.ready &&
+      engineRef.current.variantName === desiredVariant
+    ) {
+      return engineRef.current;
+    }
+    if (engineInitRef.current && engineInitRef.current.variant === desiredVariant) {
+      return engineInitRef.current.promise;
+    }
+    if (engineRef.current && engineRef.current.variantName !== desiredVariant) {
+      engineRef.current.quit();
+      engineRef.current = null;
+    }
     const e = new Engine();
-    await e.init(ai?.engine ?? 'lite');
-    e.setOption('UCI_ShowWDL', 'false');
-    engineRef.current = e;
-    return e;
+    const promise = e
+      .init(desiredVariant)
+      .then(() => {
+        e.setOption('UCI_ShowWDL', 'false');
+        engineRef.current = e;
+        return e;
+      })
+      .finally(() => {
+        if (engineInitRef.current?.promise === promise) {
+          engineInitRef.current = null;
+        }
+      });
+    engineInitRef.current = { variant: desiredVariant, promise };
+    return promise;
   }, [ai?.engine]);
 
   /** Asks the engine for the position's best lines. Drives hints and review. */
   const analyse = useCallback(
     async (depth = 12) => {
+      const gen = generationRef.current;
       const e = await ensureEngine();
+      if (gen !== generationRef.current) return [];
       const c = chessRef.current;
       const { infos } = await e.go({
         fen: c.fen(),
@@ -253,6 +345,7 @@ export function useSession(opts: SessionOptions) {
         budgetValue: depth,
         sideToMove: c.turn(),
       });
+      if (gen !== generationRef.current) return [];
       const cands = buildCandidates(infos, c.fen(), c.turn(), new Set(legalUci));
       if (cands.length > 0) {
         setEvalCp(cands[0].evalCp);
@@ -268,20 +361,32 @@ export function useSession(opts: SessionOptions) {
     if (!ai || busyRef.current) return;
     const c = chessRef.current;
     if (c.turn() === humanColor) return;
+    const gen = generationRef.current;
     busyRef.current = true;
     setEngineThinking(true);
+    let pausedClock = false;
+    if (ai.clockStopsOnEngine && clockRef.current?.runningSide() !== null) {
+      clockRef.current?.pause();
+      pausedClock = true;
+      pausedForEngineRef.current = true;
+    }
     try {
       const spec = effectiveSpec(ai);
       const e = await ensureEngine();
+      if (gen !== generationRef.current) return;
       const t0 = performance.now();
       const { bestmove, infos } = await e.go({
         fen: c.fen(),
         multiPv: Math.max(1, Math.min(spec.multiPv, legalUci.length)),
         budgetType: spec.budgetType,
         budgetValue: spec.budgetValue,
+        maxTimeMs: spec.maxTimeMs,
         sideToMove: c.turn(),
-        onInfo: (i: SearchInfo) => setEvalCp(i.evalCp),
+        onInfo: (i: SearchInfo) => {
+          if (gen === generationRef.current) setEvalCp(i.evalCp);
+        },
       });
+      if (gen !== generationRef.current) return;
 
       const cands = buildCandidates(infos, c.fen(), c.turn(), new Set(legalUci));
       let uci = bestmove;
@@ -293,17 +398,34 @@ export function useSession(opts: SessionOptions) {
         }
         setEvalCp(cands[0].evalCp);
       }
-      if (!uci) return;
+      if (!uci || uci === '(none)') return;
 
       // Keep the opponent feeling human rather than instantaneous.
       const wait = Math.max(0, minimumThinkMs(ai) - (performance.now() - t0));
       if (wait > 0) await sleep(wait);
+      if (gen !== generationRef.current) return;
+      if (agreedRef.current.draw || agreedRef.current.resignedBy || agreedRef.current.timeoutBy) return;
+
+      pausedClock = false;
+      pausedForEngineRef.current = false;
       applyMove(
         uci.slice(0, 2),
         uci.slice(2, 4),
         uci.length > 4 ? uci.slice(4, 5) : undefined,
       );
     } finally {
+      if (pausedClock && pausedForEngineRef.current) {
+        pausedForEngineRef.current = false;
+        if (
+          !agreedRef.current.draw &&
+          !agreedRef.current.resignedBy &&
+          !agreedRef.current.timeoutBy &&
+          !chessRef.current.isGameOver()
+        ) {
+          clockRef.current?.resume(chessRef.current.turn());
+          setClockTick((n) => n + 1);
+        }
+      }
       busyRef.current = false;
       setEngineThinking(false);
     }
@@ -336,6 +458,8 @@ export function useSession(opts: SessionOptions) {
 
   return {
     fen,
+    displayFen,
+    displayInCheck,
     turn,
     dests,
     lastMove,
@@ -352,6 +476,7 @@ export function useSession(opts: SessionOptions) {
     play,
     playSan,
     undo,
+    takeback,
     reset,
     setCursor,
     resign,
@@ -363,6 +488,7 @@ export function useSession(opts: SessionOptions) {
     readClock,
     refreshClock,
     dispose: () => {
+      generationRef.current += 1;
       engineRef.current?.quit();
       clockRef.current?.dispose();
     },

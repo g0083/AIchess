@@ -36,6 +36,7 @@ interface ArchiveState {
 
 const KEY = 'archive';
 const MAX_GAMES = 500;
+let hydratePromise: Promise<void> | null = null;
 
 function persistNow(games: ArchivedGame[]) {
   void idbSet(KEY, { games: games.slice(0, MAX_GAMES) });
@@ -46,15 +47,35 @@ export const useArchive = create<ArchiveState>()((set, get) => ({
   loaded: false,
 
   hydrate: async () => {
-    const saved = await idbGet<{ games: ArchivedGame[] }>(KEY, { games: [] });
-    set({ games: saved.games ?? [], loaded: true });
+    if (get().loaded) return;
+    if (hydratePromise) return hydratePromise;
+    hydratePromise = (async () => {
+      const saved = await idbGet<{ games: ArchivedGame[] }>(KEY, { games: [] });
+      const stored = saved.games ?? [];
+      const local = get().games;
+      if (local.length === 0) {
+        set({ games: stored.slice(0, MAX_GAMES), loaded: true });
+      } else {
+        const seen = new Set(local.map((g) => g.id));
+        const merged = [...local, ...stored.filter((g) => !seen.has(g.id))].slice(0, MAX_GAMES);
+        set({ games: merged, loaded: true });
+        persistNow(merged);
+      }
+    })().finally(() => {
+      hydratePromise = null;
+    });
+    return hydratePromise;
   },
 
   save: (g) => {
     const entry: ArchivedGame = { ...g, id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}` };
     const games = [entry, ...get().games].slice(0, MAX_GAMES);
     set({ games });
-    persistNow(games);
+    if (get().loaded) {
+      persistNow(games);
+    } else {
+      void get().hydrate();
+    }
   },
 
   toggleFavourite: (id) => {
@@ -76,7 +97,7 @@ export const useArchive = create<ArchiveState>()((set, get) => ({
   },
 
   clear: () => {
-    set({ games: [] });
+    set({ games: [], loaded: true });
     persistNow([]);
   },
 }));

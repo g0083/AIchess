@@ -2,18 +2,41 @@
  * Meta page: statistics, achievements and the game archive.
  */
 import { useEffect, useMemo, useState } from 'react';
-import { Link, useLocation } from 'react-router-dom';
-import { Icon, ICONS, Segmented } from '../../components/ui';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { Dialog, Icon, ICONS, Segmented } from '../../components/ui';
+import { useToast } from '../../components/Toast';
 import { useProgress, solvedToday } from '../../store/progress';
-import { useArchive } from '../../store/archive';
+import { useArchive, type ArchivedGame, type GameMode } from '../../store/archive';
 import { ACHIEVEMENTS } from '../../content/achievements';
 import { useSettings, playerName } from '../../store/settings';
 
 type Tab = 'stats' | 'awards' | 'archive';
 
+const MODE_LABELS: Record<GameMode, string> = {
+  ai: 'AI対戦',
+  p2p: 'P2P対戦',
+  local: 'オフライン',
+  analysis: '検討',
+};
+
+function downloadPgn(g: ArchivedGame): void {
+  const safeDate = (g.date || '').slice(0, 10).replace(/[^0-9-]/g, '') || 'game';
+  const safeId = g.id.replace(/[^a-zA-Z0-9-]/g, '').slice(0, 8) || 'export';
+  const filename = `chess-${safeDate}-${safeId}.pgn`;
+  const blob = new Blob([g.pgn], { type: 'application/x-chess-pgn;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export function MetaPage(): React.JSX.Element {
   const loc = useLocation();
-  const initialTab = (loc.state as { tab?: Tab })?.tab ?? 'stats';
+  const initialTab = (loc.state as { tab?: Tab } | null)?.tab ?? 'stats';
   const [tab, setTab] = useState<Tab>(initialTab);
   const name = useSettings((s) => s.displayName);
   const me = playerName(name);
@@ -23,31 +46,75 @@ export function MetaPage(): React.JSX.Element {
   const hydrateArchive = useArchive((a) => a.hydrate);
 
   useEffect(() => {
+    const next = (loc.state as { tab?: Tab } | null)?.tab;
+    if (next) setTab(next);
+  }, [loc.state]);
+
+  useEffect(() => {
     void hydrateProgress();
     void hydrateArchive();
   }, [hydrateProgress, hydrateArchive]);
 
-  let wins = 0;
-  let losses = 0;
-  let draws = 0;
-  for (const g of games) {
-    if (g.result === '1/2-1/2') {
-      draws++;
-    } else if (g.won !== undefined) {
-      if (g.won) wins++;
-      else losses++;
-    } else if (g.mode === 'p2p') {
-      const isWhite = g.white === me;
-      const isBlack = g.black === me;
-      if (isWhite) {
-        if (g.result === '1-0') wins++;
-        else if (g.result === '0-1') losses++;
-      } else if (isBlack) {
-        if (g.result === '0-1') wins++;
-        else if (g.result === '1-0') losses++;
+  const stats = useMemo(() => {
+    let aiWins = 0;
+    let aiDraws = 0;
+    let aiLosses = 0;
+    let p2pWins = 0;
+    let p2pDraws = 0;
+    let p2pLosses = 0;
+    let localGames = 0;
+
+    for (const g of games) {
+      if (g.mode === 'ai') {
+        if (g.result === '1/2-1/2') {
+          aiDraws++;
+        } else if (g.won === true) {
+          aiWins++;
+        } else if (g.won === false) {
+          aiLosses++;
+        }
+      } else if (g.mode === 'p2p') {
+        const isWhite = g.white === me;
+        const isBlack = g.black === me;
+        if (g.won !== undefined || isWhite || isBlack) {
+          if (g.result === '1/2-1/2') {
+            p2pDraws++;
+          } else if (g.won !== undefined) {
+            if (g.won) p2pWins++;
+            else p2pLosses++;
+          } else if (isWhite) {
+            if (g.result === '1-0') p2pWins++;
+            else if (g.result === '0-1') p2pLosses++;
+          } else if (isBlack) {
+            if (g.result === '0-1') p2pWins++;
+            else if (g.result === '1-0') p2pLosses++;
+          }
+        }
+      } else if (g.mode === 'local') {
+        localGames++;
       }
     }
-  }
+
+    const wins = aiWins + p2pWins;
+    const draws = aiDraws + p2pDraws;
+    const losses = aiLosses + p2pLosses;
+    const totalRated = wins + draws + losses;
+    const winRate = totalRated > 0 ? Math.round((wins / totalRated) * 100) : null;
+
+    return {
+      aiWins,
+      aiDraws,
+      aiLosses,
+      p2pWins,
+      p2pDraws,
+      p2pLosses,
+      localGames,
+      wins,
+      draws,
+      losses,
+      winRate,
+    };
+  }, [games, me]);
 
   return (
     <div className="page page--narrow">
@@ -89,10 +156,27 @@ export function MetaPage(): React.JSX.Element {
             <span className="num">{solvedToday(progress)}</span>
           </div>
           <div className="kv">
-            <span className="kv__k">勝 / 分 / 敗</span>
+            <span className="kv__k">勝 / 分 / 敗（AI・P2P対戦）</span>
             <span className="num">
-              {wins} / {draws} / {losses}
+              {stats.wins} / {stats.draws} / {stats.losses}
+              {stats.winRate !== null ? `（勝率 ${stats.winRate}%）` : ''}
             </span>
+          </div>
+          <div className="kv">
+            <span className="kv__k">AI対戦</span>
+            <span className="num">
+              {stats.aiWins}勝 {stats.aiDraws}分 {stats.aiLosses}敗
+            </span>
+          </div>
+          <div className="kv">
+            <span className="kv__k">P2P対戦</span>
+            <span className="num">
+              {stats.p2pWins}勝 {stats.p2pDraws}分 {stats.p2pLosses}敗
+            </span>
+          </div>
+          <div className="kv">
+            <span className="kv__k">オフライン2人対戦</span>
+            <span className="num">{stats.localGames}局（勝敗集計外）</span>
           </div>
           <div className="kv">
             <span className="kv__k">保存棋譜</span>
@@ -127,11 +211,15 @@ export function MetaPage(): React.JSX.Element {
     </div>
   );
 }
+
 function ArchiveList(): React.JSX.Element {
+  const toast = useToast();
+  const navigate = useNavigate();
   const games = useArchive((a) => a.games);
   const toggleFavourite = useArchive((a) => a.toggleFavourite);
   const remove = useArchive((a) => a.remove);
   const [q, setQ] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const list = useMemo(
     () =>
@@ -170,26 +258,57 @@ function ArchiveList(): React.JSX.Element {
               <span className="class-card__title">
                 {g.white} — {g.black}
               </span>
+              <span className="badge">{MODE_LABELS[g.mode] ?? g.mode}</span>
               <span className="badge badge--brass num">{g.result}</span>
             </div>
             <p className="dim mono" style={{ fontSize: '0.8rem' }}>
               {g.moves.slice(0, 18).join(' ')}
               {g.moves.length > 18 ? ' …' : ''}
             </p>
-            <div className="board-tools">
-              <button className="btn btn--sm" onClick={() => toggleFavourite(g.id)}>
-                {g.favourite ? '★' : '☆'}
+            <div className="board-tools board-tools--wrap">
+              <button
+                className="btn btn--sm btn--primary"
+                onClick={() => navigate('/play/analysis', { state: { pgn: g.pgn } })}
+              >
+                <Icon path={ICONS.play} size={15} />
+                検討で開く
               </button>
               <button
                 className="btn btn--sm"
                 onClick={() => {
-                  void navigator.clipboard?.writeText(g.pgn);
+                  try {
+                    downloadPgn(g);
+                    toast.ok('PGNファイルを保存しました');
+                  } catch {
+                    toast.error('保存に失敗しました');
+                  }
+                }}
+              >
+                <Icon path={ICONS.download} size={15} />
+                .pgn保存
+              </button>
+              <button
+                className="btn btn--sm"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(g.pgn);
+                    toast.ok('PGNをコピーしました');
+                  } catch {
+                    toast.error('コピーに失敗しました');
+                  }
                 }}
               >
                 <Icon path={ICONS.copy} size={15} />
                 PGNをコピー
               </button>
-              <button className="btn btn--sm btn--danger" onClick={() => remove(g.id)}>
+              <button
+                className={`btn btn--sm${g.favourite ? ' btn--primary' : ''}`}
+                onClick={() => toggleFavourite(g.id)}
+                aria-pressed={!!g.favourite}
+              >
+                {g.favourite ? 'お気に入り済み' : 'お気に入り'}
+              </button>
+              <button className="btn btn--sm btn--danger" onClick={() => setConfirmDeleteId(g.id)}>
                 <Icon path={ICONS.trash} size={15} />
                 削除
               </button>
@@ -198,6 +317,33 @@ function ArchiveList(): React.JSX.Element {
         ))}
         {list.length === 0 ? <li className="empty">該当なし</li> : null}
       </ul>
+
+      <Dialog
+        open={confirmDeleteId !== null}
+        title="棋譜を削除しますか？"
+        onClose={() => setConfirmDeleteId(null)}
+        footer={
+          <>
+            <button className="btn" onClick={() => setConfirmDeleteId(null)}>
+              やめる
+            </button>
+            <button
+              className="btn btn--danger"
+              onClick={() => {
+                if (confirmDeleteId !== null) {
+                  remove(confirmDeleteId);
+                  toast.ok('棋譜を削除しました');
+                }
+                setConfirmDeleteId(null);
+              }}
+            >
+              削除する
+            </button>
+          </>
+        }
+      >
+        <p>この棋譜を削除します。この操作は取り消せません。</p>
+      </Dialog>
     </div>
   );
 }

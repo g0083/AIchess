@@ -49,6 +49,28 @@ describe('puzzles', () => {
     const ids = PUZZLES.map((p) => p.id);
     expect(new Set(ids).size).toBe(ids.length);
   });
+
+  it('defines valid altSolutions for p014, p016, and p017', () => {
+    const expected: Record<string, string[]> = {
+      p014: ['exd8=R#'],
+      p016: ['g3', 'h3', 'h4'],
+      p017: ['Kf4'],
+    };
+    for (const [id, expectedAlts] of Object.entries(expected)) {
+      const puzzle = PUZZLES.find((p) => p.id === id);
+      expect(puzzle, id).toBeDefined();
+      expect(puzzle!.altSolutions, id).toBeDefined();
+      for (const san of expectedAlts) {
+        expect(puzzle!.altSolutions, `${id} contains ${san}`).toContain(san);
+      }
+      for (const san of puzzle!.altSolutions!) {
+        const c = new Chess(puzzle!.fen);
+        const mv = c.move(san);
+        expect(mv, `${id} alt ${san}`).not.toBeNull();
+        expect(mv!.san, `${id} alt exact SAN`).toBe(san);
+      }
+    }
+  });
 });
 
 describe('lessons', () => {
@@ -66,6 +88,17 @@ describe('lessons', () => {
         c.undo();
       }
     }
+  });
+
+  it('verifies l7-2 task produces exact SAN Qa4+', () => {
+    const l72 = LESSONS.find((l) => l.id === 'l7-2');
+    expect(l72).toBeDefined();
+    expect(l72!.task).toBeDefined();
+    expect(l72!.task!.accept).toContain('Qa4+');
+    const c = new Chess(l72!.task!.fen);
+    const mv = c.move('Qa4+');
+    expect(mv).not.toBeNull();
+    expect(mv!.san).toBe('Qa4+');
   });
 
   it('every quiz answer index is in range', () => {
@@ -103,6 +136,24 @@ describe('glossary and achievements', () => {
     const ids = ACHIEVEMENTS.map((a) => a.id);
     expect(new Set(ids).size).toBe(ids.length);
   });
+
+  it('contains no emoji or star symbols in primary content datasets', () => {
+    const forbidden = /[\u2605\u2606\p{Extended_Pictographic}]/u;
+    const datasets: [string, unknown][] = [
+      ['PUZZLES', PUZZLES],
+      ['THEME_LABELS', THEME_LABELS],
+      ['LESSONS', LESSONS],
+      ['CLASSES', CLASSES],
+      ['GLOSSARY', GLOSSARY],
+      ['ACHIEVEMENTS', ACHIEVEMENTS],
+      ['LEVELS', LEVELS],
+      ['PERSONALITIES', PERSONALITIES],
+    ];
+    for (const [name, data] of datasets) {
+      const serialized = JSON.stringify(data);
+      expect(serialized, `${name} must not contain emoji or star symbols`).not.toMatch(forbidden);
+    }
+  });
 });
 
 describe('room codes', () => {
@@ -128,14 +179,14 @@ describe('room codes', () => {
 
   it('derives an avatar initial', () => {
     expect(nameInitial('山田')).toBe('山');
-    expect(nameInitial('')).toBe('ぐ');
+    expect(nameInitial('')).toBe('?');
   });
 });
 
 describe('join links', () => {
   it('parses a room code out of a full URL', () => {
     expect(
-      parseRoomInput('https://g0083.github.io/AIChess/?room=ABCD2345&join=1#p2p'),
+      parseRoomInput('https://g0083.github.io/AIChess/#/play/online?room=ABCD2345'),
     ).toBe('ABCD2345');
   });
 
@@ -160,7 +211,7 @@ describe('join links', () => {
     } as never;
     try {
       expect(joinUrl('ABCD2345')).toBe(
-        'https://g0083.github.io/AIChess/?room=ABCD2345&join=1#p2p',
+        'https://g0083.github.io/AIChess/#/play/online?room=ABCD2345',
       );
     } finally {
       delete (globalThis as { window?: unknown }).window;
@@ -174,18 +225,15 @@ describe('join links', () => {
     try {
       // A trailing slash in the config must not produce a double slash.
       const url = joinUrl('ABCD2345');
-      expect(url).toContain('/AIChess/?room=');
-      expect(url).not.toContain('//?room=');
+      expect(url).toContain('/AIChess/#/play/online?room=');
+      expect(url).not.toContain('//#/play/online');
     } finally {
       delete (globalThis as { window?: unknown }).window;
     }
   });
-  it('builds a URL with the query before the hash', () => {
+  it('builds a HashRouter online lobby URL with room query', () => {
     const url = joinUrl('ABCD2345');
-    expect(url).toContain('?room=ABCD2345');
-    expect(url.indexOf('?')).toBeLessThan(url.indexOf('#'));
-    expect(url.endsWith('#p2p')).toBe(true);
-    // Outside a browser there is no origin, so only assert it when present.
+    expect(url).toContain('#/play/online?room=ABCD2345');
     const origin = getPublicOrigin();
     if (origin) expect(url.startsWith(origin)).toBe(true);
   });

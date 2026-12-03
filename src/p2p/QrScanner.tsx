@@ -31,16 +31,19 @@ export function QrScanner({
   const detectorRef = useRef<BarcodeDetectorLike | null>(null);
   const lastDecodeRef = useRef(0);
   const doneRef = useRef(false);
+  const genRef = useRef(0);
 
   const [error, setError] = useState('');
   const [manual, setManual] = useState('');
   const [facing, setFacing] = useState<'environment' | 'user'>('environment');
 
   const stop = useCallback(() => {
+    genRef.current += 1;
     if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
     rafRef.current = null;
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
+    if (videoRef.current) videoRef.current.srcObject = null;
   }, []);
 
   const start = useCallback(
@@ -56,19 +59,48 @@ export function QrScanner({
       }
 
       stop();
+      doneRef.current = false;
+      const myGen = genRef.current;
+
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: mode, width: { ideal: 1280 }, height: { ideal: 1280 } },
-          audio: false,
-        });
+        let stream: MediaStream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: mode, width: { ideal: 1280 }, height: { ideal: 1280 } },
+            audio: false,
+          });
+        } catch (e) {
+          if ((e as DOMException)?.name === 'OverconstrainedError') {
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: true,
+              audio: false,
+            });
+          } else {
+            throw e;
+          }
+        }
+
+        if (genRef.current !== myGen) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
         streamRef.current = stream;
         const v = videoRef.current;
-        if (!v) return;
+        if (!v) {
+          stream.getTracks().forEach((t) => t.stop());
+          streamRef.current = null;
+          return;
+        }
         v.srcObject = stream;
         v.setAttribute('playsinline', 'true');
         v.muted = true;
         await v.play();
-// Prefer the native detector when it exists; it is considerably faster.
+        if (genRef.current !== myGen) {
+          stop();
+          return;
+        }
+
+        // Prefer the native detector when it exists; it is considerably faster.
         const Ctor = (
           window as unknown as {
             BarcodeDetector?: new (o: { formats: string[] }) => BarcodeDetectorLike;
@@ -85,24 +117,39 @@ export function QrScanner({
         const canvas = canvasRef.current;
         const ctx = canvas?.getContext('2d', { willReadFrequently: true }) ?? null;
 
+        const scheduleNext = () => {
+          if (!doneRef.current && genRef.current === myGen) {
+            rafRef.current = requestAnimationFrame(() => void loop());
+          }
+        };
+
         const loop = async () => {
-          if (doneRef.current) return;
-          rafRef.current = requestAnimationFrame(() => void loop());
+          if (doneRef.current || genRef.current !== myGen) return;
           const now = performance.now();
-          if (now - lastDecodeRef.current < 1000 / DECODE_HZ) return;
+          if (now - lastDecodeRef.current < 1000 / DECODE_HZ) {
+            scheduleNext();
+            return;
+          }
           lastDecodeRef.current = now;
 
           const el = videoRef.current;
-          if (!el || el.readyState < 2 || !canvas || !ctx) return;
+          if (!el || el.readyState < 2 || !canvas || !ctx) {
+            scheduleNext();
+            return;
+          }
           const w = el.videoWidth;
           const h = el.videoHeight;
-          if (!w || !h) return;
+          if (!w || !h) {
+            scheduleNext();
+            return;
+          }
 
           let text: string | null = null;
           const det = detectorRef.current;
           if (det) {
             try {
               const found = await det.detect(el);
+              if (doneRef.current || genRef.current !== myGen) return;
               if (found.length > 0) text = found[0].rawValue;
             } catch {
               /* fall through to jsQR for this frame */
@@ -119,10 +166,13 @@ export function QrScanner({
             doneRef.current = true;
             stop();
             onResult(text);
+            return;
           }
+          scheduleNext();
         };
-        rafRef.current = requestAnimationFrame(() => void loop());
+        scheduleNext();
       } catch (e) {
+        if (genRef.current !== myGen) return;
         const name = (e as DOMException)?.name;
         if (name === 'NotAllowedError') {
           setError('カメラへのアクセスが許可されていません。権限を許可してから再試行してください。');
@@ -185,6 +235,9 @@ export function QrScanner({
             className="input input--mono"
             value={manual}
             onChange={(e) => setManual(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) submitManual();
+            }}
             placeholder="ROOM-XXXX-XXXX またはURL"
           />
           <button className="btn" disabled={!manual.trim()} onClick={submitManual}>

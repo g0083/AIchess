@@ -19,45 +19,59 @@ interface BeforeInstallPromptEvent extends Event {
 
 export type InstallState = 'unavailable' | 'installed' | 'installable';
 
+function detectInitialState(): InstallState {
+  if (typeof window === 'undefined') return 'unavailable';
+  const standalone =
+    window.matchMedia?.('(display-mode: standalone)').matches ||
+    (window.navigator as { standalone?: boolean }).standalone === true;
+  return standalone ? 'installed' : 'unavailable';
+}
+
+let deferredPrompt: BeforeInstallPromptEvent | null = null;
+let currentState: InstallState = detectInitialState();
+const subscribers = new Set<() => void>();
+
+function emit(): void {
+  for (const fn of subscribers) fn();
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('beforeinstallprompt', (e: Event) => {
+    // Keep it at module level so screens mounted later still receive it.
+    e.preventDefault();
+    deferredPrompt = e as BeforeInstallPromptEvent;
+    currentState = 'installable';
+    emit();
+  });
+  window.addEventListener('appinstalled', () => {
+    deferredPrompt = null;
+    currentState = 'installed';
+    emit();
+  });
+}
+
 export function useInstallPrompt() {
-  const [state, setState] = useState<InstallState>('unavailable');
-  const [deferred, setDeferred] = useState<BeforeInstallPromptEvent | null>(null);
+  const [state, setState] = useState<InstallState>(() => currentState);
 
   useEffect(() => {
-    const onPrompt = (e: Event) => {
-      // Keep it, so we can show a button the user chooses to press.
-      e.preventDefault();
-      setDeferred(e as BeforeInstallPromptEvent);
-      setState('installable');
-    };
-    const onInstalled = () => {
-      setDeferred(null);
-      setState('installed');
-    };
-    window.addEventListener('beforeinstallprompt', onPrompt);
-    window.addEventListener('appinstalled', onInstalled);
-
-    // Already running as an installed app?
-    const standalone =
-      window.matchMedia?.('(display-mode: standalone)').matches ||
-      (window.navigator as { standalone?: boolean }).standalone === true;
-    if (standalone) setState('installed');
-
+    const sync = () => setState(currentState);
+    subscribers.add(sync);
+    sync();
     return () => {
-      window.removeEventListener('beforeinstallprompt', onPrompt);
-      window.removeEventListener('appinstalled', onInstalled);
+      subscribers.delete(sync);
     };
   }, []);
 
   const install = useCallback(async (): Promise<'accepted' | 'dismissed' | 'unavailable'> => {
-    const e = deferred;
+    const e = deferredPrompt;
     if (!e) return 'unavailable';
     await e.prompt();
     const choice = await e.userChoice;
-    if (choice.outcome === 'accepted') setState('installed');
-    setDeferred(null);
+    deferredPrompt = null;
+    currentState = choice.outcome === 'accepted' ? 'installed' : 'unavailable';
+    emit();
     return choice.outcome;
-  }, [deferred]);
+  }, []);
 
   return { state, install };
 }

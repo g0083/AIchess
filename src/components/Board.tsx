@@ -6,12 +6,12 @@
  * viewport units, so it never breaks between a 320px phone, a tablet in
  * landscape, and an ultrawide monitor. The side panels scroll; the board does not.
  */
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Chess, type Square } from 'chess.js';
 import { Chessground } from '@lichess-org/chessground';
 import type { Api as ChessgroundApi } from '@lichess-org/chessground/api';
 import type { Key as CgKey } from '@lichess-org/chessground/types';
-import { pieceCss, paletteFor } from '../chess/pieces';
+import { pieceCss, pieceImage, paletteFor, type PieceRole } from '../chess/pieces';
 import { useSettings } from '../store/settings';
 import type { Color } from '../chess/rules';
 
@@ -38,6 +38,13 @@ export function toKey(s: string): CgKey {
   return s as CgKey;
 }
 
+/** Extracts the raw SVG data URI from `pieceImage()`'s CSS `url("...")` wrapper. */
+export function pieceDataUri(role: PieceRole, color: 'white' | 'black', theme: string): string {
+  const raw = pieceImage(role, color, paletteFor(theme));
+  const match = raw.match(/^url\("(.+)"\)$/);
+  return match ? match[1] : raw;
+}
+
 export interface ShapeHint {
   from: CgKey;
   to?: CgKey;
@@ -59,12 +66,85 @@ export interface BoardProps {
   viewOnly?: boolean;
   /** Highlight this side's king in red when it is in check. */
   check?: Color | null;
+  /** Enables Chessground premove when true. */
+  allowPremove?: boolean;
   onMove?: (from: CgKey, to: CgKey, promotion?: string) => void;
   onSelect?: (key: CgKey) => void;
   onDrawChange?: (shapes: ShapeHint[]) => void;
   animationDuration?: number;
   className?: string;
   ariaLabel?: string;
+}
+
+const PROMO_OPTIONS: { role: 'q' | 'n' | 'r' | 'b'; pieceRole: PieceRole; label: string }[] = [
+  { role: 'q', pieceRole: 'queen', label: 'クイーン' },
+  { role: 'n', pieceRole: 'knight', label: 'ナイト' },
+  { role: 'r', pieceRole: 'rook', label: 'ルーク' },
+  { role: 'b', pieceRole: 'bishop', label: 'ビショップ' },
+];
+
+export interface PromotionDialogProps {
+  color: Color;
+  theme: string;
+  onSelect: (role: 'q' | 'n' | 'r' | 'b') => void;
+  onCancel: () => void;
+}
+
+export function PromotionDialog({
+  color,
+  theme,
+  onSelect,
+  onCancel,
+}: PromotionDialogProps): React.JSX.Element {
+  const queenBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    queenBtnRef.current?.focus();
+  }, []);
+
+  const pieceColor = cgColor(color);
+
+  return (
+    <div
+      className="promo-overlay"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onCancel();
+      }}
+    >
+      <div className="promo-dialog" role="dialog" aria-modal="true" aria-label="成る駒を選択">
+        <p className="promo-dialog__title">成る駒を選択</p>
+        <div className="promo-dialog__pieces">
+          {PROMO_OPTIONS.map((item) => (
+            <button
+              key={item.role}
+              ref={item.role === 'q' ? queenBtnRef : undefined}
+              type="button"
+              className="btn btn--sm promo-btn"
+              onClick={() => onSelect(item.role)}
+            >
+              <img
+                className="promo-btn__icon"
+                src={pieceDataUri(item.pieceRole, pieceColor, theme)}
+                alt=""
+                aria-hidden="true"
+                width={36}
+                height={36}
+              />
+              <span className="promo-btn__label">{item.label}</span>
+            </button>
+          ))}
+        </div>
+        <button
+          type="button"
+          className="btn btn--sm btn--ghost"
+          style={{ marginTop: 6 }}
+          onClick={onCancel}
+        >
+          キャンセル
+        </button>
+      </div>
+    </div>
+  );
 }
 
 /**
@@ -91,6 +171,7 @@ export function Board(props: BoardProps): React.JSX.Element {
     shapes,
     viewOnly = false,
     check = null,
+    allowPremove = false,
     onMove,
     onSelect,
     onDrawChange,
@@ -112,6 +193,8 @@ export function Board(props: BoardProps): React.JSX.Element {
   const [size, setSize] = useState(360);
   const sizeRef = useRef(size);
   const theme = useSettings((s) => s.theme);
+  const showCoordinates = useSettings((s) => s.showCoordinates);
+  const showMoveHints = useSettings((s) => s.showMoveHints);
   const [pendingPromo, setPendingPromo] = useState<{ from: CgKey; to: CgKey; color: Color } | null>(null);
   const fenRef = useRef(fen);
   fenRef.current = fen;
@@ -180,12 +263,13 @@ export function Board(props: BoardProps): React.JSX.Element {
       fen,
       orientation: cgColor(orientation),
       turnColor: cgColor(turn ?? orientation),
-      coordinates: true,
+      coordinates: showCoordinates,
       viewOnly,
       highlight: { lastMove: true, check: true },
       animation: { enabled: animationDuration >= 70, duration: animationDuration },
       draggable: { enabled: true, distance: 3, showGhost: true, autoDistance: true },
       selectable: { enabled: true },
+      premovable: { enabled: allowPremove },
       drawable: {
         enabled: true,
         visible: true,
@@ -205,7 +289,7 @@ export function Board(props: BoardProps): React.JSX.Element {
         free: false,
         color: viewOnly ? undefined : turn ? cgColor(turn) : undefined,
         dests: new Map(),
-        showDests: true,
+        showDests: !viewOnly && showMoveHints,
         events: {
           after: (from, to) => {
             // Clear immediately so a rejected move snaps back.
@@ -239,6 +323,10 @@ export function Board(props: BoardProps): React.JSX.Element {
   }, []);
 
   // --- apply prop changes ------------------------------------------------
+  useLayoutEffect(() => {
+    apiRef.current?.redrawAll();
+  }, [size]);
+
   useEffect(() => {
     apiRef.current?.set({
       fen,
@@ -246,6 +334,14 @@ export function Board(props: BoardProps): React.JSX.Element {
       turnColor: cgColor(turn ?? orientation),
     });
   }, [fen, orientation, turn]);
+
+  useEffect(() => {
+    setPendingPromo(null);
+  }, [fen, viewOnly]);
+
+  useEffect(() => {
+    apiRef.current?.set({ coordinates: showCoordinates });
+  }, [showCoordinates]);
 
   useEffect(() => {
     apiRef.current?.set({
@@ -259,15 +355,46 @@ export function Board(props: BoardProps): React.JSX.Element {
 
   useEffect(() => {
     apiRef.current?.set({
+      premovable: { enabled: allowPremove },
+    });
+  }, [allowPremove]);
+
+  useEffect(() => {
+    apiRef.current?.set({
       movable: {
         free: false,
         color: viewOnly ? undefined : turn ? cgColor(turn) : undefined,
         dests: viewOnly ? new Map() : toDests(dests),
-        showDests: !viewOnly,
+        showDests: !viewOnly && showMoveHints,
       },
       viewOnly,
     });
-  }, [dests, turn, viewOnly]);
+  }, [dests, turn, viewOnly, showMoveHints]);
+
+  const cancelPromo = useCallback(() => {
+    setPendingPromo(null);
+    apiRef.current?.set({
+      fen,
+      movable: {
+        free: false,
+        color: viewOnly ? undefined : turn ? cgColor(turn) : undefined,
+        dests: viewOnly ? new Map() : toDests(dests),
+        showDests: !viewOnly && showMoveHints,
+      },
+    });
+  }, [fen, viewOnly, turn, dests, showMoveHints]);
+
+  useEffect(() => {
+    if (!pendingPromo) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        cancelPromo();
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [pendingPromo, cancelPromo]);
 
   const autoShapes = useMemo(
     () =>
@@ -298,43 +425,16 @@ export function Board(props: BoardProps): React.JSX.Element {
       >
         <div className="cg-wrap" ref={cgRef} style={{ width: size, height: size }} />
         {pendingPromo ? (
-          <div className="promo-overlay">
-            <div className="promo-dialog">
-              <p className="promo-dialog__title">成る駒を選択</p>
-              <div className="promo-dialog__pieces">
-                {[
-                  { role: 'q', label: 'クイーン' },
-                  { role: 'n', label: 'ナイト' },
-                  { role: 'r', label: 'ルーク' },
-                  { role: 'b', label: 'ビショップ' },
-                ].map((item) => (
-                  <button
-                    key={item.role}
-                    type="button"
-                    className="btn btn--sm promo-btn"
-                    onClick={() => {
-                      const promo = pendingPromo;
-                      setPendingPromo(null);
-                      moveCb.current?.(promo.from, promo.to, item.role);
-                    }}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </div>
-              <button
-                type="button"
-                className="btn btn--sm btn--ghost"
-                style={{ marginTop: 6 }}
-                onClick={() => {
-                  setPendingPromo(null);
-                  apiRef.current?.set({ fen });
-                }}
-              >
-                キャンセル
-              </button>
-            </div>
-          </div>
+          <PromotionDialog
+            color={pendingPromo.color}
+            theme={theme}
+            onSelect={(role) => {
+              const promo = pendingPromo;
+              setPendingPromo(null);
+              moveCb.current?.(promo.from, promo.to, role);
+            }}
+            onCancel={cancelPromo}
+          />
         ) : null}
       </div>
     </div>

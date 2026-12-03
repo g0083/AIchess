@@ -15,11 +15,25 @@ export function MoveList({
   cursor: number;
   onSelect: (index: number) => void;
 }): React.JSX.Element {
-  const endRef = useRef<HTMLDivElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
 
-  // Keep the newest move in view while the game is live.
+  // Scroll only inside the move list container so the board never scrolls out of view.
   useEffect(() => {
-    if (cursor === moves.length) endRef.current?.scrollIntoView({ block: 'end' });
+    const container = listRef.current;
+    if (!container) return;
+    if (cursor === moves.length) {
+      container.scrollTop = container.scrollHeight;
+      return;
+    }
+    const active = container.querySelector<HTMLElement>('[aria-current="true"]');
+    if (!active) return;
+    const top = active.offsetTop - container.offsetTop;
+    const bottom = top + active.offsetHeight;
+    if (top < container.scrollTop) {
+      container.scrollTop = top;
+    } else if (bottom > container.scrollTop + container.clientHeight) {
+      container.scrollTop = bottom - container.clientHeight;
+    }
   }, [cursor, moves.length]);
 
   if (moves.length === 0) {
@@ -45,7 +59,7 @@ export function MoveList({
   }
 
   return (
-    <div className="movelist">
+    <div className="movelist" ref={listRef}>
       <button
         className="btn btn--sm btn--ghost"
         onClick={() => onSelect(0)}
@@ -54,7 +68,6 @@ export function MoveList({
         初期局面
       </button>
       {rows}
-      <div ref={endRef} />
     </div>
   );
 }
@@ -64,18 +77,15 @@ function MoveButton({
   index,
   cursor,
   onSelect,
-  endRef,
 }: {
   move: GradedMove;
   index: number;
   cursor: number;
   onSelect: (i: number) => void;
-  endRef?: React.Ref<HTMLButtonElement>;
 }): React.JSX.Element {
   const isCurrent = cursor === index;
   return (
     <button
-      ref={endRef}
       className="movelist__move"
       data-grade={move.grade}
       aria-current={isCurrent}

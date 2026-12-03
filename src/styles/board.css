@@ -23,7 +23,7 @@
   align-self: stretch;
   width: 100%;
   height: 100%;
-  aspect-ratio: 1 / 1;
+  aspect-ratio: auto;
   min-width: 0;
   min-height: 0;
   display: flex;
@@ -85,29 +85,18 @@
    ---------------------------------------------------------------------- */
 
 .board-inner square.last-move {
-  background-color: color-mix(in srgb, var(--brass) 45%, transparent);
-}
-.board-inner square.move-dest {
-  background: radial-gradient(circle at center, var(--sq-move) 0 26%, transparent 27%);
-}
-.board-inner square.oc.move-dest {
-  background: none;
-}
-.board-inner square.selected {
-  background-color: color-mix(in srgb, var(--brass) 55%, transparent);
-}
-.board-inner square.check {
-  background: radial-gradient(circle at center, var(--sq-check) 0 30%, transparent 32%);
-}
-
-.board-inner square.last-move {
   background-color: var(--sq-light-sel);
 }
 .board-inner square.move-dest {
   background: radial-gradient(circle at center, var(--sq-move) 0 26%, transparent 27%);
 }
 .board-inner square.oc.move-dest {
-  background: none;
+  background: radial-gradient(
+    circle at center,
+    transparent 0 68%,
+    var(--sq-move) 69% 86%,
+    transparent 87%
+  );
 }
 .board-inner square.selected {
   background-color: color-mix(in srgb, var(--brass) 45%, transparent);
@@ -148,7 +137,12 @@
 }
 .board-inner coords.ranks coord {
   transform: translateY(41%);
+}
+.board-inner coords.ranks coord:nth-child(odd) {
   color: var(--coord-light);
+}
+.board-inner coords.ranks coord:nth-child(even) {
+  color: var(--coord-dark);
 }
 .board-inner coords.files {
   bottom: 1px;
@@ -156,10 +150,11 @@
   width: 100%;
   height: 14px;
 }
-.board-inner coords.files coord {
+.board-inner coords.files coord:nth-child(odd) {
   color: var(--coord-dark);
-  mix-blend-mode: difference;
-  opacity: 0.9;
+}
+.board-inner coords.files coord:nth-child(even) {
+  color: var(--coord-light);
 }
 
 /* --- arrows and shapes -------------------------------------------------- */
@@ -218,5 +213,24 @@
 }
 .promo-btn {
   min-width: 72px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 8px 10px;
 }
-
+.promo-btn:focus-visible {
+  outline: 2px solid var(--brass);
+  outline-offset: 2px;
+}
+.promo-btn__icon {
+  width: 36px;
+  height: 36px;
+  display: block;
+  pointer-events: none;
+}
+.promo-btn__label {
+  font-size: var(--fs-xs);
+  line-height: 1.2;
+}

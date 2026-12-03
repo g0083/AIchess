@@ -14,6 +14,7 @@ import {
   getPersonality,
   type AiConfig,
   type LevelSpec,
+  type Personality,
 } from './profile';
 
 export interface Candidate {
@@ -39,15 +40,45 @@ export interface OpponentChoice {
   thinkMs: number;
 }
 
+const CENTER_SQUARES = new Set(['d4', 'e4', 'd5', 'e5']);
+const EXTENDED_CENTER_SQUARES = new Set([
+  'c3', 'd3', 'e3', 'f3',
+  'c4', 'f4', 'c5', 'f5',
+  'c6', 'd6', 'e6', 'f6',
+]);
+
+/**
+ * Computes a modest centipawn preference bonus from the personality weights.
+ * Positive values lower effective loss so matching moves are preferred.
+ */
+function personalityBonusCp(c: Candidate, p: Personality): number {
+  const to = c.uci.slice(2, 4);
+  const isCapture = c.san.includes('x');
+  const isCheck = c.san.includes('+') || c.san.includes('#');
+  const isPromotion = c.san.includes('=') || c.uci.length > 4;
+  const isCastle = c.san.startsWith('O-O');
+
+  const materialFeature = (isCapture ? 30 : 0) + (isPromotion ? 40 : 0);
+  const aggressionFeature = (isCheck ? 35 : 0) + (isCapture ? 10 : 0);
+  const positionalFeature =
+    (CENTER_SQUARES.has(to) ? 25 : EXTENDED_CENTER_SQUARES.has(to) ? 10 : 0) +
+    (isCastle ? 20 : 0);
+
+  return (
+    materialFeature * (p.materialWeight - 1) +
+    aggressionFeature * (p.aggressionWeight - 1) +
+    positionalFeature * (p.positionalWeight - 1)
+  );
+}
+
 /**
  * Softmax over candidate losses. A temperature of 0 means "always the best
  * move"; higher values flatten the distribution so the opponent sometimes
  * prefers the second-best move even when blending is disabled.
  */
-function softmaxPick(cands: Candidate[], temperature: number, rand: () => number): number {
-  if (cands.length === 0) return -1;
+function softmaxPick(losses: number[], temperature: number, rand: () => number): number {
+  if (losses.length === 0) return -1;
   if (temperature <= 0) return 0;
-  const losses = cands.map((c) => c.lossCp);
   const min = Math.min(...losses);
   const t = Math.max(1, temperature);
   const weights = losses.map((l) => Math.exp(-(l - min) / t));
@@ -78,11 +109,10 @@ export function buildCandidates(
   const out: Candidate[] = [];
   for (const info of latest) {
     const uci = info.pv[0];
-    if (!uci || !legalUci.has(uci)) continue;
-    // A promotion needs all four fields; the PV only carries the first two,
-    // so recover the suffix from the legal move list.
+    if (!uci) continue;
+    // Complete promotion suffix before checking legality against legalUci.
     const full = completeUci(chess, uci);
-    if (!full) continue;
+    if (!full || !legalUci.has(full)) continue;
     let san = '';
     try {
       const m = chess.move({
@@ -131,7 +161,7 @@ export interface ChooseOptions {
 
 /**
  * Picks the opponent's move from the candidate set according to the level's
- * blending and temperature settings.
+ * blending, personality weights, and temperature settings.
  */
 export function chooseMove(
   candidates: Candidate[],
@@ -149,20 +179,26 @@ export function chooseMove(
   const pool = candidates.filter((c) => c.lossCp <= greedyWindow);
   const usable = pool.length > 0 ? pool : [candidates[0]];
 
-  // Sorting by loss means index 0 is the engine's top choice.
-  const ordered = [...usable].sort((a, b) => a.lossCp - b.lossCp);
+  // Adjust effective loss by personality weights and sort so index 0 is preferred.
+  const scored = usable
+    .map((candidate) => ({
+      candidate,
+      effectiveLoss: Math.max(0, candidate.lossCp - personalityBonusCp(candidate, personality)),
+    }))
+    .sort((a, b) => a.effectiveLoss - b.effectiveLoss || a.candidate.lossCp - b.candidate.lossCp);
+
+  const ordered = scored.map((s) => s.candidate);
+  const losses = scored.map((s) => s.effectiveLoss);
 
   let index = 0;
-  const isTopLoss = ordered[0].lossCp;
-  const canWeaken = ordered.length > 1 && isTopLoss === 0;
+  const canWeaken = ordered.length > 1 && ordered[0].lossCp === 0;
   if (canWeaken && rand() < spec.blendChance) {
-    // Drop the best move and choose among the rest, so a weakened move is
+    // Drop the top move and choose among the rest, so a weakened move is
     // always genuinely different from the top choice.
-    const rest = ordered.slice(1);
-    const pick = softmaxPick(rest, spec.temperature, rand);
+    const pick = softmaxPick(losses.slice(1), spec.temperature, rand);
     index = 1 + (pick < 0 ? 0 : pick);
   } else if (spec.temperature > 0 && ordered.length > 1) {
-    index = Math.max(0, softmaxPick(ordered, spec.temperature, rand));
+    index = Math.max(0, softmaxPick(losses, spec.temperature, rand));
   }
 
   const chosen = ordered[Math.min(index, ordered.length - 1)];

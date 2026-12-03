@@ -111,6 +111,8 @@ export interface LevelSpec {
   elo: number;
   budgetType: 'depth' | 'time' | 'nodes';
   budgetValue: number;
+  /** depth/nodes 指定時の上限思考時間（ms）。シングルスレッド WASM の長時間フリーズ防止用。 */
+  maxTimeMs?: number;
   /** MultiPV の幅。blend を使うには 2 以上が必要。 */
   multiPv: number;
   /** 最善手より blendWindow 以上評価が悪い手を混ぜる確率。 */
@@ -216,6 +218,7 @@ export const LEVELS: LevelSpec[] = [
     elo: 2200,
     budgetType: 'depth',
     budgetValue: 26,
+    maxTimeMs: 2500,
     multiPv: 3,
     blendChance: 0.012,
     blendWindow: 30,
@@ -230,6 +233,7 @@ export const LEVELS: LevelSpec[] = [
     elo: 2600,
     budgetType: 'depth',
     budgetValue: 40,
+    maxTimeMs: 4000,
     multiPv: 2,
     blendChance: 0,
     blendWindow: 0,

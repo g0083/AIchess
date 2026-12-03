@@ -3,10 +3,11 @@
  */
 import { useEffect, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { Dialog, Field, Icon, ICONS } from '../../components/ui';
+import { Dialog, Field, Icon, ICONS, Segmented } from '../../components/ui';
 import { QrInvite } from '../../p2p/QrCode';
 import { QrScanner } from '../../p2p/QrScanner';
 import { makeRoomCode, formatRoomCode } from '../../p2p/roomCodes';
+import type { HostSideChoice } from '../../p2p/useP2P';
 import { getPublicOrigin, parseRoomInput } from '../../config/site';
 import { useSettings, playerName } from '../../store/settings';
 import { CLOCK_PRESETS } from '../../chess/clock';
@@ -15,13 +16,14 @@ import { useToast } from '../../components/Toast';
 export function OnlineLobbyPage(): React.JSX.Element {
   const nav = useNavigate();
   const toast = useToast();
-  const [params] = useSearchParams();
+  const [params, setParams] = useSearchParams();
 
   const name = useSettings((s) => s.displayName);
   const clockPresetId = useSettings((s) => s.clockPresetId);
   const set = useSettings((s) => s.set);
 
   const [room, setRoom] = useState(() => makeRoomCode());
+  const [hostSide, setHostSide] = useState<HostSideChoice>('w');
   const [scanning, setScanning] = useState(false);
   const [input, setInput] = useState('');
   const [pending, setPending] = useState<string | null>(null);
@@ -39,13 +41,32 @@ export function OnlineLobbyPage(): React.JSX.Element {
     document.addEventListener('visibilitychange', check);
     return () => document.removeEventListener('visibilitychange', check);
   }, [params]);
-const origin = getPublicOrigin();
+
+  const dismissPending = () => {
+    setPending(null);
+    if (params.has('room')) {
+      const next = new URLSearchParams(params);
+      next.delete('room');
+      setParams(next, { replace: true });
+    }
+    const locUrl = new URL(window.location.href);
+    if (locUrl.searchParams.has('room')) {
+      locUrl.searchParams.delete('room');
+      window.history.replaceState(window.history.state, '', locUrl.toString());
+    }
+  };
+
+  const origin = getPublicOrigin();
 
   const host = () =>
-    nav('/play/online/host', { state: { room, whiteName: playerName(name), clockPresetId } });
+    nav(`/play/online/host?room=${encodeURIComponent(room)}&side=${encodeURIComponent(hostSide)}`, {
+      state: { room, whiteName: playerName(name), clockPresetId, hostSide },
+    });
 
   const join = (code: string) =>
-    nav('/play/online/join', { state: { room: code, blackName: playerName(name), clockPresetId } });
+    nav(`/play/online/join?room=${encodeURIComponent(code)}`, {
+      state: { room: code, blackName: playerName(name), clockPresetId },
+    });
 
   const submitInput = () => {
     const code = parseRoomInput(input);
@@ -91,7 +112,7 @@ const origin = getPublicOrigin();
                 onChange={(e) => setInput(e.target.value)}
                 placeholder="ROOM-XXXX-XXXX"
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') submitInput();
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) submitInput();
                 }}
               />
               <button className="btn" disabled={!input.trim()} onClick={submitInput}>
@@ -110,7 +131,8 @@ const origin = getPublicOrigin();
         <Field label="あなたの表示名" hint="相手の画面にもこの名前が表示されます。">
           <input
             className="input"
-            value={playerName(name)}
+            value={name}
+            placeholder="ゲスト"
             maxLength={24}
             onChange={(e) => set('displayName', e.target.value.slice(0, 24))}
           />
@@ -127,6 +149,18 @@ const origin = getPublicOrigin();
               </option>
             ))}
           </select>
+        </Field>
+        <Field label="自分の手番">
+          <Segmented
+            label="自分の手番"
+            value={hostSide}
+            onChange={setHostSide}
+            options={[
+              { value: 'w', label: '先手・白' },
+              { value: 'b', label: '後手・黒' },
+              { value: 'random', label: 'ランダム' },
+            ]}
+          />
         </Field>
 
         <QrInvite code={room} />
@@ -160,10 +194,10 @@ const origin = getPublicOrigin();
       <Dialog
         open={!!pending && !scanning}
         title="対戦室が見つかりました"
-        onClose={() => setPending(null)}
+        onClose={dismissPending}
         footer={
           <>
-            <button className="btn" onClick={() => setPending(null)}>
+            <button className="btn" onClick={dismissPending}>
               やめる
             </button>
             <button className="btn btn--primary" onClick={() => join(pending!)}>

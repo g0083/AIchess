@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   HashRouter,
   Routes,
@@ -7,8 +7,11 @@ import {
   NavLink,
   Link,
   useLocation,
+  useNavigate,
 } from 'react-router-dom';
 import { useSettings } from './store/settings';
+import { useProgress } from './store/progress';
+import { useArchive } from './store/archive';
 import { Icon, ICONS } from './components/ui';
 import { ToastProvider } from './components/Toast';
 import { loadSiteConfig } from './config/site';
@@ -42,6 +45,8 @@ export function App(): React.JSX.Element {
   // location.origin, which on a sub-path host is the domain root.
   useEffect(() => {
     let alive = true;
+    void useProgress.getState().hydrate();
+    void useArchive.getState().hydrate();
     void loadSiteConfig().then(() => {
       if (alive) setConfigReady(true);
     });
@@ -72,6 +77,17 @@ export function App(): React.JSX.Element {
  */
 function Shell({ configReady }: { configReady: boolean }): React.JSX.Element {
   const location = useLocation();
+  const nav = useNavigate();
+  const roomChecked = useRef(false);
+
+  useEffect(() => {
+    if (roomChecked.current) return;
+    roomChecked.current = true;
+    const room = new URLSearchParams(window.location.search).get('room');
+    if (room && !location.pathname.startsWith('/play/online')) {
+      nav(`/play/online?room=${encodeURIComponent(room)}`, { replace: true });
+    }
+  }, [location.pathname, nav]);
 
   return (
     <div className="app">
@@ -89,7 +105,7 @@ function Shell({ configReady }: { configReady: boolean }): React.JSX.Element {
           <main className="app__main">
             {configReady ? (
               <Routes>
-                <Route path="/" element={<HomePage />} />
+                <Route path="/" element={<HomeOrRoom />} />
                 <Route path="/play" element={<ModeChooser />} />
                 <Route path="/play/ai" element={<AiSetupPage />} />
                 <Route path="/play/ai/game" element={<AiGamePage />} />
@@ -102,7 +118,7 @@ function Shell({ configReady }: { configReady: boolean }): React.JSX.Element {
                 <Route path="/learn/*" element={<LearnHomePage />} />
                 <Route path="/meta" element={<MetaPage />} />
                 <Route path="/settings" element={<SettingsPage />} />
-                <Route path="/p2p" element={<Navigate to="/play/online" replace />} />
+                <Route path="/p2p" element={<P2pRedirect />} />
                 <Route path="*" element={<Navigate to="/" replace />} />
               </Routes>
             ) : (
@@ -115,6 +131,24 @@ function Shell({ configReady }: { configReady: boolean }): React.JSX.Element {
           <BottomNav pathname={location.pathname} />
         </div>
   );
+}
+
+function HomeOrRoom(): React.JSX.Element {
+  const location = useLocation();
+  const room = new URLSearchParams(location.search).get('room');
+  if (room) {
+    return <Navigate to={`/play/online?room=${encodeURIComponent(room)}`} replace />;
+  }
+  return <HomePage />;
+}
+
+function P2pRedirect(): React.JSX.Element {
+  const location = useLocation();
+  const room =
+    new URLSearchParams(location.search).get('room') ??
+    new URLSearchParams(window.location.search).get('room');
+  const search = room ? `?room=${encodeURIComponent(room)}` : location.search;
+  return <Navigate to={`/play/online${search}`} replace />;
 }
 
 /**
@@ -157,7 +191,10 @@ function TopNav(): React.JSX.Element {
 
 function BottomNav({ pathname }: { pathname: string }): React.JSX.Element {
   // Full-bleed game screens provide their own chrome and action bar.
-  const hidden = /^\/play\/(ai|local|online)\/(game|host|join)/.test(pathname);
+  const hidden =
+    /^\/play\/(ai|local|online)\/(game|host|join)/.test(pathname) ||
+    pathname === '/play/analysis' ||
+    pathname.startsWith('/play/analysis/');
   if (hidden) return <></>;
   return (
     <nav className="app__nav" aria-label="メインメニュー">

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { Chess } from 'chess.js';
 import {
+  Rules,
   materialSummary,
   positionResult,
   toMoveRecord,
@@ -38,6 +39,47 @@ describe('rules', () => {
     const r = positionResult(new Chess(START), { resignedBy: 'w' });
     expect(r.reason).toBe('投了');
     expect(r.winner).toBe('b');
+  });
+
+  it('draws on timeout when the opponent lacks mating material', () => {
+    // Black has only a king (and in the second case king + single knight), so White flagging is a draw.
+    const loneKing = new Chess('4k3/8/8/8/8/8/4P3/4K3 w - - 0 1');
+    const r1 = positionResult(loneKing, { timeoutBy: 'w' });
+    expect(r1.over).toBe(true);
+    expect(r1.reason).toBe('時間切れ（決着不能）');
+    expect(r1.winner).toBeUndefined();
+
+    const kingAndKnight = new Chess('4k1n1/8/8/8/8/8/4Q3/4K3 w - - 0 1');
+    const r2 = positionResult(kingAndKnight, { timeoutBy: 'w' });
+    expect(r2.over).toBe(true);
+    expect(r2.reason).toBe('時間切れ（決着不能）');
+    expect(r2.winner).toBeUndefined();
+
+    // When the opponent has mating material (e.g. a rook), timeout awards the win.
+    const withRook = new Chess('4k2r/8/8/8/8/8/4Q3/4K3 w - - 0 1');
+    const r3 = positionResult(withRook, { timeoutBy: 'w' });
+    expect(r3.over).toBe(true);
+    expect(r3.reason).toBe('時間切れ');
+    expect(r3.winner).toBe('b');
+  });
+
+  it('returns castling rights accurately for the non-moving side', () => {
+    const whiteToMove = new Rules('r3k2r/8/8/8/8/8/8/R3K2R w Kq - 0 1');
+    expect(whiteToMove.canCastle('w')).toEqual({ king: true, queen: false });
+    expect(whiteToMove.canCastle('b')).toEqual({ king: false, queen: true });
+
+    const blackToMove = new Rules('r3k2r/8/8/8/8/8/8/R3K2R b Qk - 0 1');
+    expect(blackToMove.canCastle('w')).toEqual({ king: false, queen: true });
+    expect(blackToMove.canCastle('b')).toEqual({ king: true, queen: false });
+  });
+
+  it('does not set agreed flag on a fifty-move rule draw', () => {
+    const c = new Chess('4k3/8/8/8/8/8/8/4K2R w - - 100 60');
+    const r = positionResult(c);
+    expect(r.over).toBe(true);
+    expect(r.reason).toBe('50手ルール');
+    expect(r.winner).toBeUndefined();
+    expect(r.agreed).toBeUndefined();
   });
 
   it('records moves with SAN and the resulting FEN', () => {
