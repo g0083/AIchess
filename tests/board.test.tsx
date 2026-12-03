@@ -279,5 +279,6 @@ describe('Board', () => {
     expect(blackSvg).toContain(PALETTES.ink.blackFill);
 
     unmount();
+    useSettings.getState().reset();
   });
 });

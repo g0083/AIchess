@@ -341,6 +341,7 @@ export function Board(props: BoardProps): React.JSX.Element {
 
   useEffect(() => {
     apiRef.current?.set({ coordinates: showCoordinates });
+    apiRef.current?.redrawAll();
   }, [showCoordinates]);
 
   useEffect(() => {
