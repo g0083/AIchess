@@ -16,6 +16,7 @@ export function LocalSetupPage(): React.JSX.Element {
   const [whiteName, setWhiteName] = useState(playerName(name));
   const [blackName, setBlackName] = useState('黒');
   const [dualClock, setDualClock] = useState(true);
+  const [tabletop, setTabletop] = useState(false);
 
   return (
     <div className="page page--narrow">
@@ -67,6 +68,11 @@ export function LocalSetupPage(): React.JSX.Element {
           onChange={setDualClock}
         />
         <Switch
+          label="対面テーブルモード（上側プレイヤー表示を180度回転）"
+          checked={tabletop}
+          onChange={setTabletop}
+        />
+        <Switch
           label="投了の確認を出す"
           checked={confirmResign}
           onChange={(v) => set('confirmResign', v)}
@@ -78,7 +84,12 @@ export function LocalSetupPage(): React.JSX.Element {
           className="btn btn--primary btn--lg btn--block"
           onClick={() =>
             nav('/play/local/game', {
-              state: { whiteName: whiteName || '白', blackName: blackName || '黒', dualClock },
+              state: {
+                whiteName: whiteName || '白',
+                blackName: blackName || '黒',
+                dualClock,
+                tabletop,
+              },
             })
           }
         >

@@ -35,6 +35,7 @@ export interface AuthState {
   hostColor?: 'w' | 'b';
   sentAt?: number;
   clockPresetId?: string;
+  spectatorCount?: number;
   reset?: boolean;
 }
 
@@ -50,6 +51,9 @@ export interface RoomHandlers {
   onResign?: (peerId: string) => void;
   onDraw?: (action: OfferAction, peerId: string) => void;
   onRematch?: (action: OfferAction, peerId: string) => void;
+  onTakeback?: (action: OfferAction, peerId: string) => void;
+  onSpectatorCount?: (count: number) => void;
+  onSpectatorAssigned?: (isSpectator: boolean) => void;
   /** Host-side: a (re)joining peer wants the current position. */
   onRequestState?: (peerId: string) => void;
   onRenamed?: (peer: Peer) => void;
@@ -71,6 +75,14 @@ interface RoomInternal {
 
 type Empty = Record<string, never>;
 
+interface HelloPayload {
+  name: string;
+  spectator: boolean;
+  reply?: boolean;
+  assignedSpectator?: boolean;
+  role?: Role;
+}
+
 export class Room {
   readonly code: string;
   readonly role: Role;
@@ -79,16 +91,20 @@ export class Room {
   private h: RoomHandlers;
   private _status: RoomStatus = 'idle';
   private peers = new Map<string, Peer>();
+  private spectators = new Set<string>();
   private opponentId: string | null = null;
+  private _isSpectator = false;
+  private confirmedPlayer = false;
 
   private act!: {
-    hello: Action<{ name: string; spectator: boolean; reply?: boolean }>;
+    hello: Action<HelloPayload>;
     move: Action<{ from: string; to: string; promotion?: string }>;
     state: Action<AuthState>;
     chat: Action<{ text: string }>;
     resign: Action<Empty>;
     draw: Action<{ action: OfferAction }>;
     rematch: Action<{ action: OfferAction }>;
+    takeback: Action<{ action: OfferAction }>;
     req: Action<Empty>;
   };
 
@@ -123,6 +139,7 @@ export class Room {
       resign: this.room.makeAction('resign'),
       draw: this.room.makeAction('draw'),
       rematch: this.room.makeAction('rematch'),
+      takeback: this.room.makeAction('takeback'),
       req: this.room.makeAction('req'),
     };
 
@@ -130,54 +147,105 @@ export class Room {
     this.room.onPeerLeave = (id) => this.handleLeave(id);
 
     this.act.hello.onMessage = (data, meta) => {
-      if (this.opponentId === null && !data?.spectator) {
-        this.opponentId = meta.peerId;
+      if (this.role === 'host') {
+        if (this.opponentId === null && !data?.spectator) {
+          this.opponentId = meta.peerId;
+        }
+        const isSpec =
+          Boolean(data?.spectator) || (this.opponentId !== null && meta.peerId !== this.opponentId);
+        const prev = this.peers.get(meta.peerId);
+        const peer: Peer = {
+          id: meta.peerId,
+          name: String(data?.name ?? (isSpec ? '観戦者' : 'ゲスト')).slice(0, 24),
+          spectator: isSpec,
+        };
+        this.peers.set(meta.peerId, peer);
+        this.syncSpectatorEntry(meta.peerId, isSpec);
+
+        const changed = !prev || prev.name !== peer.name || prev.spectator !== peer.spectator;
+        if (changed && meta.peerId === this.opponentId) {
+          this.h.onRenamed?.(peer);
+        }
+        if (!data?.reply) {
+          this.sendHello(meta.peerId, true, isSpec);
+        }
+        if (isSpec) {
+          this.h.onRequestState?.(meta.peerId);
+        }
+      } else {
+        if (data?.role === 'host') {
+          this.opponentId = meta.peerId;
+          if (data.assignedSpectator === true) {
+            this.setSpectator(true);
+          } else if (data.assignedSpectator === false) {
+            this.confirmedPlayer = true;
+            this.setSpectator(false);
+          }
+        } else if (this.opponentId === null && !data?.spectator) {
+          this.opponentId = meta.peerId;
+        }
+
+        const isSpec =
+          Boolean(data?.spectator) ||
+          (data?.role !== 'host' && this.opponentId !== null && meta.peerId !== this.opponentId);
+        const prev = this.peers.get(meta.peerId);
+        const peer: Peer = {
+          id: meta.peerId,
+          name: String(data?.name ?? 'ゲスト').slice(0, 24),
+          spectator: isSpec,
+        };
+        this.peers.set(meta.peerId, peer);
+        this.syncSpectatorEntry(meta.peerId, Boolean(data?.spectator));
+
+        if (!this.confirmedPlayer && !this._isSpectator) {
+          const activePlayers = [...this.peers.values()].filter((p) => !p.spectator).length;
+          if (activePlayers >= 2) {
+            this.setSpectator(true);
+          }
+        }
+
+        const changed = !prev || prev.name !== peer.name || prev.spectator !== peer.spectator;
+        if (changed && meta.peerId === this.opponentId) {
+          this.h.onRenamed?.(peer);
+        }
+        // Reply once so both sides learn each other's names without looping.
+        if (!data?.reply) {
+          this.sendHello(meta.peerId, true);
+        }
       }
-      const prev = this.peers.get(meta.peerId);
-      const peer: Peer = {
-        id: meta.peerId,
-        name: String(data?.name ?? 'ゲスト').slice(0, 24),
-        spectator: Boolean(data?.spectator) || (this.opponentId !== null && meta.peerId !== this.opponentId),
-      };
-      this.peers.set(meta.peerId, peer);
-      const changed = !prev || prev.name !== peer.name || prev.spectator !== peer.spectator;
-      if (changed && meta.peerId === this.opponentId) {
-        this.h.onRenamed?.(peer);
-      }
-      // Reply once so both sides learn each other's names without looping.
-      if (!data?.reply) {
-        this.sendHello(meta.peerId, true);
-      }
+
       if (this.peers.size > 0 && this._status !== 'connected') {
         this.setStatus('connected');
       }
     };
 
     this.act.move.onMessage = (data, meta) => {
-      if (this.role !== 'host' || meta.peerId !== this.opponentId) return;
+      if (this.role !== 'host' || meta.peerId !== this.opponentId || this.spectators.has(meta.peerId)) {
+        return;
+      }
       this.h.onMoveProposal?.(String(data?.from), String(data?.to), data?.promotion);
     };
 
     this.act.state.onMessage = (data, meta) => {
       if (this.role === 'host') return;
       if (this.opponentId === null) this.opponentId = meta.peerId;
-      if (meta.peerId !== this.opponentId) return;
+      if (!this._isSpectator && meta.peerId !== this.opponentId) return;
       this.h.onState?.(data);
     };
 
     this.act.chat.onMessage = (data, meta) => {
-      if (meta.peerId !== this.opponentId) return;
+      if (meta.peerId !== this.opponentId || this.spectators.has(meta.peerId)) return;
       const text = String(data?.text ?? '').slice(0, 500);
       if (text) this.h.onChat?.(meta.peerId, this.peerName(meta.peerId), text);
     };
 
     this.act.resign.onMessage = (_d, meta) => {
-      if (meta.peerId !== this.opponentId) return;
+      if (meta.peerId !== this.opponentId || this.spectators.has(meta.peerId)) return;
       this.h.onResign?.(meta.peerId);
     };
 
     this.act.draw.onMessage = (data, meta) => {
-      if (meta.peerId !== this.opponentId) return;
+      if (meta.peerId !== this.opponentId || this.spectators.has(meta.peerId)) return;
       const action = data?.action;
       if (action === 'offer' || action === 'accept' || action === 'decline') {
         this.h.onDraw?.(action, meta.peerId);
@@ -185,16 +253,23 @@ export class Room {
     };
 
     this.act.rematch.onMessage = (data, meta) => {
-      if (meta.peerId !== this.opponentId) return;
+      if (meta.peerId !== this.opponentId || this.spectators.has(meta.peerId)) return;
       const action = data?.action;
       if (action === 'offer' || action === 'accept' || action === 'decline') {
         this.h.onRematch?.(action, meta.peerId);
       }
     };
 
+    this.act.takeback.onMessage = (data, meta) => {
+      if (meta.peerId !== this.opponentId || this.spectators.has(meta.peerId)) return;
+      const action = data?.action;
+      if (action === 'offer' || action === 'accept' || action === 'decline') {
+        this.h.onTakeback?.(action, meta.peerId);
+      }
+    };
+
     this.act.req.onMessage = (_d, meta) => {
       if (this.role !== 'host') return;
-      if (this.opponentId !== null && meta.peerId !== this.opponentId) return;
       this.h.onRequestState?.(meta.peerId);
     };
 
@@ -210,12 +285,20 @@ export class Room {
     return selfId;
   }
 
+  get isSpectator(): boolean {
+    return this._isSpectator;
+  }
+
   peerList(): Peer[] {
     return [...this.peers.values()];
   }
 
   peerCount(): number {
     return this.peers.size;
+  }
+
+  spectatorCount(): number {
+    return this.spectators.size;
   }
 
   peerName(id: string): string {
@@ -234,6 +317,23 @@ export class Room {
   private setStatus(s: RoomStatus, detail?: string) {
     this._status = s;
     this.h.onStatus?.(s, detail);
+  }
+
+  private setSpectator(flag: boolean) {
+    if (this._isSpectator === flag) return;
+    this._isSpectator = flag;
+    this.h.onSpectatorAssigned?.(flag);
+  }
+
+  private syncSpectatorEntry(id: string, isSpec: boolean) {
+    const had = this.spectators.has(id);
+    if (isSpec && !had) {
+      this.spectators.add(id);
+      this.h.onSpectatorCount?.(this.spectators.size);
+    } else if (!isSpec && had) {
+      this.spectators.delete(id);
+      this.h.onSpectatorCount?.(this.spectators.size);
+    }
   }
 
   private safeSend<T>(action: Action<T>, data: T, target?: string) {
@@ -264,6 +364,28 @@ export class Room {
   }
 
   private handleJoin(id: string) {
+    if (this.role === 'host') {
+      if (this.opponentId === null) {
+        this.opponentId = id;
+      }
+      const isSpec = id !== this.opponentId;
+      const peer: Peer = {
+        id,
+        name: isSpec ? '観戦者' : '接続中',
+        spectator: isSpec,
+      };
+      this.peers.set(id, peer);
+      this.syncSpectatorEntry(id, isSpec);
+      this.sendHello(id, false, isSpec);
+      this.setStatus('connected');
+      if (!isSpec) {
+        this.h.onPeerJoin?.(peer);
+      } else {
+        this.h.onRequestState?.(id);
+      }
+      return;
+    }
+
     if (this.opponentId === null) {
       this.opponentId = id;
     }
@@ -273,6 +395,9 @@ export class Room {
       spectator: id !== this.opponentId,
     };
     this.peers.set(id, peer);
+    if (!this.confirmedPlayer && this.peers.size >= 2) {
+      this.setSpectator(true);
+    }
     this.sendHello(id, false);
     this.setStatus('connected');
     if (id === this.opponentId) {
@@ -282,6 +407,10 @@ export class Room {
 
   private handleLeave(id: string) {
     this.peers.delete(id);
+    const wasSpectator = this.spectators.delete(id);
+    if (wasSpectator) {
+      this.h.onSpectatorCount?.(this.spectators.size);
+    }
     const wasOpponent = id === this.opponentId;
     if (wasOpponent) {
       this.opponentId = null;
@@ -292,42 +421,55 @@ export class Room {
     }
   }
 
-  private sendHello(target?: string, reply?: boolean) {
-    this.safeSend(
-      this.act.hello,
-      reply ? { name: this.displayName, spectator: false, reply: true } : { name: this.displayName, spectator: false },
-      target,
-    );
+  private sendHello(target?: string, reply?: boolean, assignedSpectator?: boolean) {
+    const payload: HelloPayload = {
+      name: this.displayName,
+      spectator: this._isSpectator,
+      role: this.role,
+      ...(reply ? { reply: true } : {}),
+      ...(this.role === 'host' && assignedSpectator !== undefined ? { assignedSpectator } : {}),
+    };
+    this.safeSend(this.act.hello, payload, target);
   }
 
   // --- outbound messages --------------------------------------------------
   sendMove(from: string, to: string, promotion?: string) {
+    if (this._isSpectator) return;
     this.safeSend(this.act.move, { from, to, promotion }, this.opponentId ?? undefined);
   }
 
-  /** Host only: broadcast the authoritative position. */
+  /** Host only: broadcast the authoritative position to all peers (including spectators). */
   sendState(state: AuthState, target?: string) {
     if (this.role !== 'host') return;
-    this.safeSend(this.act.state, state, target ?? this.opponentId ?? undefined);
+    this.safeSend(this.act.state, state, target);
   }
 
   sendChat(text: string) {
+    if (this._isSpectator) return;
     this.safeSend(this.act.chat, { text: text.slice(0, 500) }, this.opponentId ?? undefined);
   }
 
   sendResign() {
+    if (this._isSpectator) return;
     this.safeSend(this.act.resign, {}, this.opponentId ?? undefined);
   }
 
   sendDraw(action: OfferAction) {
+    if (this._isSpectator) return;
     this.safeSend(this.act.draw, { action }, this.opponentId ?? undefined);
   }
 
   sendRematch(action: OfferAction) {
+    if (this._isSpectator) return;
     this.safeSend(this.act.rematch, { action }, this.opponentId ?? undefined);
   }
 
-  /** Guest only: ask the host to resend the current position. */
+  sendTakeback(action: OfferAction) {
+    if (this._isSpectator) return;
+    this.safeSend(this.act.takeback, { action }, this.opponentId ?? undefined);
+  }
+
+  /** Guest or spectator: ask the host to resend the current position. */
   requestState() {
     if (this.role !== 'guest') return;
     this.safeSend(this.act.req, {}, this.opponentId ?? undefined);
@@ -344,9 +486,13 @@ export class Room {
     this.act.resign.onMessage = null;
     this.act.draw.onMessage = null;
     this.act.rematch.onMessage = null;
+    this.act.takeback.onMessage = null;
     this.act.req.onMessage = null;
     this.peers.clear();
+    this.spectators.clear();
     this.opponentId = null;
+    this._isSpectator = false;
+    this.confirmedPlayer = false;
     try {
       const res = this.room.leave();
       if (res && typeof res.catch === 'function') {

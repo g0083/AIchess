@@ -8,6 +8,7 @@
  * The shared pedestal and collar are reused by every piece, which is what makes
  * the set read as one family rather than six unrelated drawings.
  */
+import type { PieceSetId } from '../store/settings';
 
 export type PieceRole = 'king' | 'queen' | 'rook' | 'bishop' | 'knight' | 'pawn';
 
@@ -36,7 +37,6 @@ const BODIES: Record<PieceRole, string> = {
     <path d="M22.5 5.2c3.72 0 6.74 4.06 6.74 9.05 0 3.2-1.15 5.9-2.9 7.9l2.5 5.05c.28.57-.12 1.25-.75 1.25H16.41c-.63 0-1.03-.68-.75-1.25l2.5-5.05c-1.75-2-2.9-4.7-2.9-7.9 0-4.99 3.02-9.05 6.74-9.05z"/>
     <circle cx="22.5" cy="4.4" r="2.15"/>`,
 
-
   // --- knight: the classic Staunton horse, facing left.
   // Drawn as head+neck silhouette plus two ear spikes, which keeps the ear
   // angles crisp instead of letting a single path round them off.
@@ -47,8 +47,6 @@ const BODIES: Record<PieceRole, string> = {
     <circle cx="14.1" cy="17.3" r="1.4"/>
     <circle cx="12.2" cy="19.5" r="0.75"/>
     <path d="M25.2 12.6c1.6 2.6 2 5.9 1.1 8.8" fill="none" stroke-width="1.5" stroke-linecap="round"/>`,
-
-
 
   // --- queen: a crown of seven points with a pearl on each tip.
   queen: `
@@ -68,7 +66,6 @@ const BODIES: Record<PieceRole, string> = {
     <path d="M12.4 28.2c0-7.9 2.4-13.1 6.6-15.7h7c4.2 2.6 6.6 7.8 6.6 15.7z"/>
     <path d="M22.5 1.2c.72 0 1.3.58 1.3 1.3v2.7h2.7c.72 0 1.3.58 1.3 1.3s-.58 1.3-1.3 1.3h-2.7v2.7c0 .72-.58 1.3-1.3 1.3s-1.3-.58-1.3-1.3V7.8h-2.7c-.72 0-1.3-.58-1.3-1.3s.58-1.3 1.3-1.3h2.7V2.5c0-.72.58-1.3 1.3-1.3z"/>
     <path d="M17.3 13.9c3.2-1.5 7.2-1.5 10.4 0" fill="none" stroke-width="1.3" stroke-linecap="round"/>`,
-
 };
 
 /** Extra engraved lines that read as detail at 40px+ and never muddy smaller sizes. */
@@ -97,10 +94,11 @@ function markup(
   const edge = color === 'white' ? p.whiteEdge : p.blackEdge;
   const detail = color === 'white' ? p.whiteDetail : p.blackDetail;
   const hi = color === 'white' ? p.whiteSheen : p.blackSheen;
+  const strokeWidth = p.strokeWidth ?? 1.45;
   const detailLines = (DETAIL[role] ?? '').replaceAll('var(--piece-detail)', detail);
   return (
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 45 45" width="45" height="45">` +
-    `<g fill="${fill}" stroke="${edge}" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round">` +
+    `<g fill="${fill}" stroke="${edge}" stroke-width="${strokeWidth}" stroke-linejoin="round" stroke-linecap="round">` +
     BODIES[role] +
     `</g>` +
     detailLines +
@@ -124,10 +122,12 @@ export interface PiecePalette {
   blackEdge: string;
   blackDetail: string;
   blackSheen: string;
+  /** Optional outline stroke width for stylized piece sets. */
+  strokeWidth?: number;
 }
 
 /**
- * Palettes per app theme.
+ * Palettes per app theme (classic Staunton set).
  *
  * The colours MUST be literal. An SVG used as a CSS background-image is
  * rendered in an isolated document and cannot see the page's CSS custom
@@ -168,8 +168,46 @@ export const PALETTES: Record<string, PiecePalette> = {
   },
 };
 
-export function paletteFor(theme: string): PiecePalette {
-  return PALETTES[theme] ?? PALETTES.washi;
+/** High-contrast sumi-ink monochrome palettes for pieceSet === 'ink'. */
+export const INK_PALETTES: Record<string, PiecePalette> = {
+  washi: {
+    whiteFill: '#faf6ee',
+    whiteEdge: '#0c0b09',
+    whiteDetail: '#4d463c',
+    whiteSheen: '#ffffff',
+    blackFill: '#141210',
+    blackEdge: '#050403',
+    blackDetail: '#c8b48a',
+    blackSheen: '#e4dfd4',
+    strokeWidth: 1.95,
+  },
+  sepia: {
+    whiteFill: '#f5ecd9',
+    whiteEdge: '#17120c',
+    whiteDetail: '#594c3a',
+    whiteSheen: '#fffdf7',
+    blackFill: '#1c1610',
+    blackEdge: '#080604',
+    blackDetail: '#d4ba84',
+    blackSheen: '#ebe2cf',
+    strokeWidth: 1.95,
+  },
+  ink: {
+    whiteFill: '#fbf8f1',
+    whiteEdge: '#070605',
+    whiteDetail: '#6b6255',
+    whiteSheen: '#ffffff',
+    blackFill: '#1a1816',
+    blackEdge: '#030302',
+    blackDetail: '#d6c396',
+    blackSheen: '#ede8dc',
+    strokeWidth: 1.95,
+  },
+};
+
+export function paletteFor(theme: string, pieceSet: PieceSetId = 'classic'): PiecePalette {
+  const table = pieceSet === 'ink' ? INK_PALETTES : PALETTES;
+  return table[theme] ?? table.washi;
 }
 
 /** Base64-encodes the SVG for a data URI. */
@@ -193,13 +231,25 @@ export function pieceImage(
   color: 'white' | 'black',
   palette: PiecePalette = PALETTES.washi,
 ): string {
-  const key = `${role}-${color}-${palette.whiteFill}-${palette.blackFill}`;
+  const key = `${role}-${color}-${palette.whiteFill}-${palette.whiteEdge}-${palette.blackFill}-${palette.blackDetail}-${palette.strokeWidth ?? 1.45}`;
   let v = CACHE.get(key);
   if (!v) {
     v = `url("data:image/svg+xml;base64,${toBase64(markup(role, color, palette))}")`;
     CACHE.set(key, v);
   }
   return v;
+}
+
+/** Extracts the raw SVG data URI (`data:image/svg+xml;base64,...`) for an <img> src. */
+export function pieceDataUrl(
+  color: 'white' | 'black',
+  role: PieceRole,
+  theme = 'washi',
+  pieceSet: PieceSetId = 'classic',
+): string {
+  const raw = pieceImage(role, color, paletteFor(theme, pieceSet));
+  const match = raw.match(/^url\("(.+)"\)$/);
+  return match ? match[1] : raw;
 }
 
 /** Emits the CSS rules chessground needs to paint the set. */
@@ -214,4 +264,19 @@ export function pieceCss(palette: PiecePalette = PALETTES.washi): string {
       ),
     )
     .join('\n');
+}
+
+/**
+ * Injects the generated piece artwork into `#cg-piece-set`. Re-runs when the
+ * theme or pieceSet changes, because colours are baked into the SVG data URIs.
+ */
+export function injectPieceCss(theme: string, pieceSet: PieceSetId = 'classic'): void {
+  if (typeof document === 'undefined') return;
+  let el = document.getElementById('cg-piece-set') as HTMLStyleElement | null;
+  if (!el) {
+    el = document.createElement('style');
+    el.id = 'cg-piece-set';
+    document.head.appendChild(el);
+  }
+  el.textContent = pieceCss(paletteFor(theme, pieceSet));
 }

@@ -50,12 +50,20 @@ export interface ProgressState {
 
   hydrate: () => Promise<void>;
   touch: () => void;
-  recordPuzzle: (id: string, correct: boolean, ms: number, puzzleRating?: number) => void;
+  recordPuzzle: (
+    id: string,
+    correct: boolean,
+    ms: number,
+    puzzleRating?: number,
+    multiMove?: boolean,
+  ) => void;
   rateCard: (id: string, result: SrsResult) => void;
   markLesson: (id: string) => void;
   passClassTest: (level: number, score: number) => void;
   setOpeningMastery: (id: string, v: number) => void;
   grantAchievement: (id: string) => boolean;
+  unlockAchievement: (id: string) => void;
+  importSnapshot: (data: Record<string, unknown>) => Promise<void>;
   addGame: () => void;
   updateAiRating: (rating: number) => void;
   reset: () => Promise<void>;
@@ -125,6 +133,14 @@ function daysBetween(a: string, b: string): number {
   return Math.round((new Date(b).getTime() - new Date(a).getTime()) / 86_400_000);
 }
 
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function finiteNumber(v: unknown): number | null {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
 interface Persisted {
   streak: number;
   lastActiveDay: string;
@@ -162,6 +178,26 @@ const INITIAL: Persisted & { loaded: boolean } = {
   totalGames: 0,
 };
 
+function toPersisted(c: ProgressState): Persisted {
+  return {
+    streak: c.streak,
+    lastActiveDay: c.lastActiveDay,
+    puzzleRating: c.puzzleRating,
+    puzzleDeviation: c.puzzleDeviation,
+    aiRating: c.aiRating,
+    lessons: c.lessons,
+    unlockedClass: c.unlockedClass,
+    classTests: c.classTests,
+    openings: c.openings,
+    cards: c.cards,
+    achievements: c.achievements,
+    daily: c.daily,
+    gamesToday: c.gamesToday,
+    gamesDay: c.gamesDay,
+    totalGames: c.totalGames,
+  };
+}
+
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let hydratePromise: Promise<void> | null = null;
 
@@ -170,24 +206,7 @@ function scheduleSave(): void {
   if (saveTimer !== null) clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
     saveTimer = null;
-    const c = useProgress.getState();
-    void idbSet(KEY, {
-      streak: c.streak,
-      lastActiveDay: c.lastActiveDay,
-      puzzleRating: c.puzzleRating,
-      puzzleDeviation: c.puzzleDeviation,
-      aiRating: c.aiRating,
-      lessons: c.lessons,
-      unlockedClass: c.unlockedClass,
-      classTests: c.classTests,
-      openings: c.openings,
-      cards: c.cards,
-      achievements: c.achievements,
-      daily: c.daily,
-      gamesToday: c.gamesToday,
-      gamesDay: c.gamesDay,
-      totalGames: c.totalGames,
-    });
+    void idbSet(KEY, toPersisted(useProgress.getState()));
   }, 400);
 }
 
@@ -213,6 +232,9 @@ export const useProgress = create<ProgressState>()((set, get) => ({
       if (streak >= 3) {
         get().grantAchievement('streak-3');
       }
+      if (streak >= 7) {
+        get().grantAchievement('streak-7');
+      }
       return;
     }
     const next = daysBetween(lastActiveDay, today) === 1 ? streak + 1 : 1;
@@ -220,10 +242,13 @@ export const useProgress = create<ProgressState>()((set, get) => ({
     if (next >= 3) {
       get().grantAchievement('streak-3');
     }
+    if (next >= 7) {
+      get().grantAchievement('streak-7');
+    }
     scheduleSave();
   },
 
-  recordPuzzle: (_id, correct, ms, puzzleRating = START_RATING) => {
+  recordPuzzle: (_id, correct, ms, puzzleRating = START_RATING, multiMove = false) => {
     const cur = get();
     const { rating, deviation } = glickoLite(
       cur.puzzleRating,
@@ -244,9 +269,15 @@ export const useProgress = create<ProgressState>()((set, get) => ({
     });
     if (correct) {
       get().grantAchievement('first-puzzle');
+      if (multiMove) {
+        get().grantAchievement('multi-puzzle');
+      }
       const totalSolved = Object.values(daily).reduce((sum, d) => sum + d.solved, 0);
       if (totalSolved >= 20) {
         get().grantAchievement('puzzles-20');
+      }
+      if (totalSolved >= 50) {
+        get().grantAchievement('puzzles-50');
       }
     }
     scheduleSave();
@@ -277,6 +308,9 @@ export const useProgress = create<ProgressState>()((set, get) => ({
     if (unlockedClass > cur.unlockedClass || unlockedClass >= 1) {
       get().grantAchievement('class-clear');
     }
+    if (LESSONS.length > 0 && Object.values(lessons).filter(Boolean).length >= LESSONS.length) {
+      get().grantAchievement('all-lessons');
+    }
     scheduleSave();
     get().touch();
   },
@@ -299,16 +333,180 @@ export const useProgress = create<ProgressState>()((set, get) => ({
     if (nextVal >= 0.8) {
       get().grantAchievement('opening-master');
     }
+    if (Object.values(openings).filter((val) => val >= 0.8).length >= 3) {
+      get().grantAchievement('opening-3');
+    }
     scheduleSave();
     get().touch();
   },
 
   grantAchievement: (id) => {
-    if (get().achievements.includes(id)) return false;
+    if (!id || get().achievements.includes(id)) return false;
     const achievements = [...get().achievements, id];
     set({ achievements });
     scheduleSave();
     return true;
+  },
+
+  unlockAchievement: (id) => {
+    get().grantAchievement(id);
+  },
+
+  importSnapshot: async (data) => {
+    if (!isPlainRecord(data)) return;
+    if (!get().loaded) {
+      await get().hydrate();
+    }
+    if (saveTimer !== null) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+
+    const cur = get();
+
+    const lessons: Record<string, boolean> = { ...cur.lessons };
+    if (isPlainRecord(data.lessons)) {
+      for (const [k, v] of Object.entries(data.lessons)) {
+        if (typeof v === 'boolean' && v) {
+          lessons[k] = true;
+        }
+      }
+    }
+
+    const classTests: Record<number, { passed: boolean; score: number }> = { ...cur.classTests };
+    if (isPlainRecord(data.classTests)) {
+      for (const [k, v] of Object.entries(data.classTests)) {
+        const level = Number(k);
+        if (
+          Number.isInteger(level) &&
+          level >= 0 &&
+          isPlainRecord(v) &&
+          typeof v.passed === 'boolean' &&
+          typeof v.score === 'number' &&
+          Number.isFinite(v.score)
+        ) {
+          classTests[level] = { passed: v.passed, score: v.score };
+        }
+      }
+    }
+
+    const openings: Record<string, number> = { ...cur.openings };
+    if (isPlainRecord(data.openings)) {
+      for (const [k, v] of Object.entries(data.openings)) {
+        const num = finiteNumber(v);
+        if (num !== null) {
+          const normalized = num > 1 ? Math.min(1, num / 100) : Math.max(0, num);
+          openings[k] = Math.max(openings[k] ?? 0, normalized);
+        }
+      }
+    }
+
+    const cards: Record<string, SrsCard> = { ...cur.cards };
+    if (isPlainRecord(data.cards)) {
+      for (const [k, v] of Object.entries(data.cards)) {
+        if (!isPlainRecord(v)) continue;
+        const reps = finiteNumber(v.reps);
+        const lapses = finiteNumber(v.lapses);
+        const ease = finiteNumber(v.ease);
+        const interval = finiteNumber(v.interval);
+        const due = finiteNumber(v.due);
+        if (
+          typeof v.id === 'string' &&
+          reps !== null &&
+          lapses !== null &&
+          ease !== null &&
+          interval !== null &&
+          due !== null
+        ) {
+          const lastResult =
+            v.lastResult === 'again' ||
+            v.lastResult === 'hard' ||
+            v.lastResult === 'good' ||
+            v.lastResult === 'easy'
+              ? v.lastResult
+              : undefined;
+          cards[k] = {
+            id: v.id,
+            reps: Math.max(0, Math.floor(reps)),
+            lapses: Math.max(0, Math.floor(lapses)),
+            ease: Math.max(1.3, Math.min(2.8, ease)),
+            interval: Math.max(0, Math.floor(interval)),
+            due,
+            ...(lastResult ? { lastResult } : {}),
+          };
+        }
+      }
+    }
+
+    const achievementSet = new Set<string>(cur.achievements);
+    if (Array.isArray(data.achievements)) {
+      for (const item of data.achievements) {
+        if (typeof item === 'string' && item.trim().length > 0) {
+          achievementSet.add(item);
+        }
+      }
+    }
+
+    const daily: Record<string, { solved: number; date: string }> = { ...cur.daily };
+    if (isPlainRecord(data.daily)) {
+      for (const [k, v] of Object.entries(data.daily)) {
+        if (!isPlainRecord(v)) continue;
+        const solved = finiteNumber(v.solved);
+        if (solved !== null && solved >= 0) {
+          const date = typeof v.date === 'string' && v.date ? v.date : k;
+          const prev = daily[k]?.solved ?? 0;
+          daily[k] = { solved: Math.max(prev, Math.floor(solved)), date };
+        }
+      }
+    }
+
+    const streakVal = finiteNumber(data.streak);
+    const puzzleRatingVal = finiteNumber(data.puzzleRating);
+    const puzzleDeviationVal = finiteNumber(data.puzzleDeviation);
+    const aiRatingVal = finiteNumber(data.aiRating);
+    const unlockedClassVal = finiteNumber(data.unlockedClass);
+    const gamesTodayVal = finiteNumber(data.gamesToday);
+    const totalGamesVal = finiteNumber(data.totalGames);
+
+    const next: Persisted = {
+      streak: streakVal !== null ? Math.max(cur.streak, Math.max(0, Math.floor(streakVal))) : cur.streak,
+      lastActiveDay:
+        typeof data.lastActiveDay === 'string' && data.lastActiveDay
+          ? data.lastActiveDay
+          : cur.lastActiveDay,
+      puzzleRating:
+        puzzleRatingVal !== null
+          ? Math.round(Math.max(600, Math.min(2600, puzzleRatingVal)))
+          : cur.puzzleRating,
+      puzzleDeviation:
+        puzzleDeviationVal !== null
+          ? Math.round(Math.max(30, Math.min(350, puzzleDeviationVal)))
+          : cur.puzzleDeviation,
+      aiRating:
+        aiRatingVal !== null
+          ? Math.round(Math.max(600, Math.min(2600, aiRatingVal)))
+          : cur.aiRating,
+      lessons,
+      unlockedClass:
+        unlockedClassVal !== null
+          ? Math.max(cur.unlockedClass, Math.max(0, Math.min(8, Math.floor(unlockedClassVal))))
+          : cur.unlockedClass,
+      classTests,
+      openings,
+      cards,
+      achievements: Array.from(achievementSet),
+      daily,
+      gamesToday:
+        gamesTodayVal !== null ? Math.max(0, Math.floor(gamesTodayVal)) : cur.gamesToday,
+      gamesDay: typeof data.gamesDay === 'string' ? data.gamesDay : cur.gamesDay,
+      totalGames:
+        totalGamesVal !== null
+          ? Math.max(cur.totalGames, Math.max(0, Math.floor(totalGamesVal)))
+          : cur.totalGames,
+    };
+
+    set({ ...next, loaded: true });
+    await idbSet(KEY, next);
   },
 
   addGame: () => {

@@ -2,16 +2,115 @@
  * Settings: appearance, play, engine, public link and data.
  * Also hosts the opt-in download for the 99 MB engine.
  */
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { Dialog, Field, Icon, ICONS, Segmented, Switch } from '../../components/ui';
 import { InstallCard } from '../../components/InstallCard';
-import { useSettings, sanitizeName, type ThemeId } from '../../store/settings';
+import {
+  useSettings,
+  sanitizeName,
+  type ThemeId,
+  type PieceSetId,
+  type NotationLang,
+  type Settings,
+} from '../../store/settings';
 import { useProgress } from '../../store/progress';
-import { useArchive } from '../../store/archive';
+import { useArchive, type ArchivedGame } from '../../store/archive';
 import { getPublicOrigin, setPublicOriginOverride, getPublicOriginOverride } from '../../config/site';
 import { useToast } from '../../components/Toast';
 import { engineUrl } from '../../ai/stockfish';
+
+interface BackupPayload {
+  version: 1;
+  exportedAt: string;
+  settings?: Partial<Settings>;
+  progress?: Record<string, unknown>;
+  games?: ArchivedGame[];
+}
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function extractSettingsSnapshot(state: Settings): Settings {
+  return {
+    theme: state.theme,
+    pieceSet: state.pieceSet,
+    notationLang: state.notationLang,
+    showCoordinates: state.showCoordinates,
+    highlightLastMove: state.highlightLastMove,
+    showMoveHints: state.showMoveHints,
+    sound: state.sound,
+    autoFlip: state.autoFlip,
+    confirmResign: state.confirmResign,
+    coachExplanation: state.coachExplanation,
+    showThreats: state.showThreats,
+    highlightHanging: state.highlightHanging,
+    displayName: state.displayName,
+    clockPresetId: state.clockPresetId,
+    ai: state.ai,
+    fullEngineReady: state.fullEngineReady,
+  };
+}
+
+function sanitizeSettingsPatch(raw: Record<string, unknown>): Partial<Settings> {
+  const out: Partial<Settings> = {};
+  if (raw.theme === 'washi' || raw.theme === 'sepia' || raw.theme === 'ink') {
+    out.theme = raw.theme;
+  }
+  if (raw.pieceSet === 'classic' || raw.pieceSet === 'ink') {
+    out.pieceSet = raw.pieceSet;
+  }
+  if (raw.notationLang === 'ja' || raw.notationLang === 'en') {
+    out.notationLang = raw.notationLang;
+  }
+  if (typeof raw.showCoordinates === 'boolean') out.showCoordinates = raw.showCoordinates;
+  if (typeof raw.highlightLastMove === 'boolean') out.highlightLastMove = raw.highlightLastMove;
+  if (typeof raw.showMoveHints === 'boolean') out.showMoveHints = raw.showMoveHints;
+  if (typeof raw.sound === 'boolean') out.sound = raw.sound;
+  if (typeof raw.autoFlip === 'boolean') out.autoFlip = raw.autoFlip;
+  if (typeof raw.confirmResign === 'boolean') out.confirmResign = raw.confirmResign;
+  if (typeof raw.coachExplanation === 'boolean') out.coachExplanation = raw.coachExplanation;
+  if (typeof raw.showThreats === 'boolean') out.showThreats = raw.showThreats;
+  if (typeof raw.highlightHanging === 'boolean') out.highlightHanging = raw.highlightHanging;
+  if (typeof raw.displayName === 'string') out.displayName = sanitizeName(raw.displayName);
+  if (typeof raw.clockPresetId === 'string' && raw.clockPresetId.trim()) {
+    out.clockPresetId = raw.clockPresetId;
+  }
+  if (typeof raw.fullEngineReady === 'boolean') out.fullEngineReady = raw.fullEngineReady;
+  if (isPlainRecord(raw.ai) && typeof raw.ai.level === 'string') {
+    out.ai = { ...useSettings.getState().ai, ...(raw.ai as Partial<Settings['ai']>) };
+  }
+  return out;
+}
+
+function parseBackupJson(text: string): BackupPayload | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!isPlainRecord(parsed)) return null;
+  if (parsed.version !== 1) return null;
+
+  const hasSettings = parsed.settings !== undefined;
+  const hasProgress = parsed.progress !== undefined;
+  const hasGames = parsed.games !== undefined;
+  if (!hasSettings && !hasProgress && !hasGames) return null;
+
+  if (hasSettings && !isPlainRecord(parsed.settings)) return null;
+  if (hasProgress && !isPlainRecord(parsed.progress)) return null;
+  if (hasGames && !Array.isArray(parsed.games)) return null;
+
+  return {
+    version: 1,
+    exportedAt: typeof parsed.exportedAt === 'string' ? parsed.exportedAt : '',
+    settings: hasSettings ? sanitizeSettingsPatch(parsed.settings as Record<string, unknown>) : undefined,
+    progress: hasProgress ? (parsed.progress as Record<string, unknown>) : undefined,
+    games: hasGames ? (parsed.games as ArchivedGame[]) : undefined,
+  };
+}
 
 export function SettingsPage(): React.JSX.Element {
   const [params] = useSearchParams();
@@ -19,6 +118,9 @@ export function SettingsPage(): React.JSX.Element {
   const s = useSettings();
   const hydrateProgress = useProgress((p) => p.hydrate);
   const resetProgress = useProgress((p) => p.reset);
+  const importProgressSnapshot = useProgress((p) => p.importSnapshot);
+  const hydrateArchive = useArchive((a) => a.hydrate);
+  const importArchiveGames = useArchive((a) => a.importGames);
   const clearArchive = useArchive((a) => a.clear);
   const games = useArchive((a) => a.games);
 
@@ -26,10 +128,14 @@ export function SettingsPage(): React.JSX.Element {
   const [origin, setOrigin] = useState(getPublicOriginOverride());
   const [confirmReset, setConfirmReset] = useState(false);
   const [fullOpen, setFullOpen] = useState(params.get('engine') === 'full');
+  const [pendingBackup, setPendingBackup] = useState<BackupPayload | null>(null);
+  const [restoring, setRestoring] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     void hydrateProgress();
-  }, [hydrateProgress]);
+    void hydrateArchive();
+  }, [hydrateProgress, hydrateArchive]);
 
   useEffect(() => {
     setNameInput(s.displayName);
@@ -39,6 +145,88 @@ export function SettingsPage(): React.JSX.Element {
     const cleaned = sanitizeName(nameInput);
     setNameInput(cleaned);
     s.set('displayName', cleaned);
+  };
+
+  const handleExportBackup = async () => {
+    await Promise.all([hydrateProgress(), hydrateArchive()]);
+    const st = useSettings.getState();
+    const pr = useProgress.getState();
+    const ar = useArchive.getState();
+
+    const payload = {
+      version: 1 as const,
+      exportedAt: new Date().toISOString(),
+      settings: extractSettingsSnapshot(st),
+      progress: {
+        streak: pr.streak,
+        lastActiveDay: pr.lastActiveDay,
+        puzzleRating: pr.puzzleRating,
+        puzzleDeviation: pr.puzzleDeviation,
+        aiRating: pr.aiRating,
+        lessons: pr.lessons,
+        unlockedClass: pr.unlockedClass,
+        classTests: pr.classTests,
+        openings: pr.openings,
+        cards: pr.cards,
+        achievements: pr.achievements,
+        daily: pr.daily,
+        gamesToday: pr.gamesToday,
+        gamesDay: pr.gamesDay,
+        totalGames: pr.totalGames,
+      },
+      games: ar.games,
+    };
+
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    a.href = url;
+    a.download = `shogiya-chess-backup-${dateStamp}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    toast.ok('バックアップを書き出しました');
+  };
+
+  const handleBackupFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = parseBackupJson(text);
+      if (!parsed) {
+        toast.error('バックアップファイルの形式が正しくありません');
+        return;
+      }
+      setPendingBackup(parsed);
+    } catch {
+      toast.error('ファイルの読み込みに失敗しました');
+    }
+  };
+
+  const handleConfirmRestore = async () => {
+    if (!pendingBackup || restoring) return;
+    setRestoring(true);
+    try {
+      if (pendingBackup.settings && Object.keys(pendingBackup.settings).length > 0) {
+        s.patch(pendingBackup.settings);
+      }
+      if (pendingBackup.progress) {
+        await importProgressSnapshot(pendingBackup.progress);
+      }
+      if (pendingBackup.games) {
+        await importArchiveGames(pendingBackup.games);
+      }
+      setPendingBackup(null);
+      toast.ok('バックアップから復元しました');
+    } catch {
+      toast.error('バックアップの復元に失敗しました');
+    } finally {
+      setRestoring(false);
+    }
   };
 
   return (
@@ -81,6 +269,26 @@ export function SettingsPage(): React.JSX.Element {
               { value: 'washi', label: '和紙' },
               { value: 'sepia', label: 'セピア' },
               { value: 'ink', label: '墨' },
+            ]}
+          />
+        </Field>
+        <Field label="駒デザイン">
+          <Segmented
+            value={s.pieceSet}
+            onChange={(v) => s.set('pieceSet', v as PieceSetId)}
+            options={[
+              { value: 'classic', label: 'クラシック' },
+              { value: 'ink', label: '墨風' },
+            ]}
+          />
+        </Field>
+        <Field label="棋譜表記" hint="棋譜の駒表記を日本語または英語SANから選べます。">
+          <Segmented
+            value={s.notationLang}
+            onChange={(v) => s.set('notationLang', v as NotationLang)}
+            options={[
+              { value: 'ja', label: '日本語' },
+              { value: 'en', label: '英語SAN' },
             ]}
           />
         </Field>
@@ -191,6 +399,34 @@ export function SettingsPage(): React.JSX.Element {
         <InstallCard />
       </div>
 
+      <section className="card card--pad" style={{ marginBottom: 'var(--sp-4)' }}>
+        <h2 className="card__title">
+          <Icon path={ICONS.download} size={18} />
+          データのバックアップ・復元
+        </h2>
+        <p className="dim" style={{ fontSize: '0.85rem', marginBottom: 'var(--sp-3)' }}>
+          現在の設定、学習進捗・実績・レーティング、保存された棋譜一覧を JSON ファイルに保存したり、
+          別の端末やブラウザへ復元したりできます。
+        </p>
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".json,application/json"
+          style={{ display: 'none' }}
+          onChange={(e) => void handleBackupFileChange(e)}
+        />
+        <div className="board-tools board-tools--wrap">
+          <button className="btn" onClick={() => void handleExportBackup()}>
+            <Icon path={ICONS.download} size={15} />
+            バックアップを書き出す（JSON）
+          </button>
+          <button className="btn" onClick={() => fileInputRef.current?.click()}>
+            <Icon path={ICONS.share} size={15} />
+            バックアップから復元（JSON）
+          </button>
+        </div>
+      </section>
+
       <section className="card card--pad">
         <h2 className="card__title">データ</h2>
         <div className="kv">
@@ -211,6 +447,49 @@ export function SettingsPage(): React.JSX.Element {
         ready={s.fullEngineReady}
         onReady={() => s.set('fullEngineReady', true)}
       />
+
+      <Dialog
+        open={pendingBackup !== null}
+        title="バックアップから復元しますか？"
+        onClose={() => {
+          if (!restoring) setPendingBackup(null);
+        }}
+        footer={
+          <>
+            <button className="btn" disabled={restoring} onClick={() => setPendingBackup(null)}>
+              やめる
+            </button>
+            <button
+              className="btn btn--primary"
+              disabled={restoring}
+              onClick={() => void handleConfirmRestore()}
+            >
+              {restoring ? '復元中...' : '復元する'}
+            </button>
+          </>
+        }
+      >
+        <p style={{ marginBottom: 'var(--sp-2)' }}>
+          選択したバックアップファイルの内容（設定・学習進捗・棋譜）をこの端末へ取り込みます。
+        </p>
+        {pendingBackup ? (
+          <div className="dim" style={{ fontSize: '0.85rem' }}>
+            {pendingBackup.exportedAt ? (
+              <div>書き出し日時: {pendingBackup.exportedAt}</div>
+            ) : null}
+            <div>
+              含まれるデータ:
+              {[
+                pendingBackup.settings ? '設定' : '',
+                pendingBackup.progress ? '学習進捗・実績' : '',
+                pendingBackup.games ? `棋譜 ${pendingBackup.games.length} 件` : '',
+              ]
+                .filter(Boolean)
+                .join(' / ')}
+            </div>
+          </div>
+        ) : null}
+      </Dialog>
 
       <Dialog
         open={confirmReset}

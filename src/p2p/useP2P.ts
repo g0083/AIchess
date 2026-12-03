@@ -35,6 +35,8 @@ export interface P2PApi {
   pingMs: number | null;
   myColor: Color;
   hostColor: Color;
+  spectatorCount: number;
+  isSpectator: boolean;
   reconnectSecondsLeft: number | null;
   fen: string;
   displayFen: string;
@@ -59,6 +61,10 @@ export interface P2PApi {
   acceptDraw: () => void;
   declineDraw: () => void;
   drawOfferState: OfferState;
+  requestTakeback: () => void;
+  acceptTakeback: () => void;
+  declineTakeback: () => void;
+  takebackState: OfferState;
   requestRematch: () => void;
   acceptRematch: () => void;
   declineRematch: () => void;
@@ -135,6 +141,8 @@ export function useP2P(opts: UseP2POptions): P2PApi {
   const [statusDetail, setStatusDetail] = useState<string | undefined>();
   const [peer, setPeer] = useState<Peer | null>(null);
   const [pingMs, setPingMs] = useState<number | null>(null);
+  const [spectatorCount, setSpectatorCount] = useState(0);
+  const [isSpectator, setIsSpectator] = useState(false);
   const [reconnectSecondsLeft, setReconnectSecondsLeft] = useState<number | null>(null);
   const [fen, setFen] = useState(chessRef.current.fen());
   const [moves, setMoves] = useState<GradedMove[]>([]);
@@ -144,6 +152,7 @@ export function useP2P(opts: UseP2POptions): P2PApi {
   const [chat, setChat] = useState<ChatLine[]>([]);
   const [unreadChat, setUnreadChat] = useState(0);
   const [drawOfferState, setDrawOfferState] = useState<OfferState>('none');
+  const [takebackState, setTakebackState] = useState<OfferState>('none');
   const [rematchState, setRematchState] = useState<OfferState>('none');
   const [clockGen, setClockGen] = useState(0);
   const [, setTicks] = useState(0);
@@ -158,8 +167,12 @@ export function useP2P(opts: UseP2POptions): P2PApi {
   readyRef.current = ready;
   const finishedRef = useRef(finished);
   finishedRef.current = finished;
+  const isSpectatorRef = useRef(isSpectator);
+  isSpectatorRef.current = isSpectator;
   const drawOfferStateRef = useRef(drawOfferState);
   drawOfferStateRef.current = drawOfferState;
+  const takebackStateRef = useRef(takebackState);
+  takebackStateRef.current = takebackState;
   const rematchStateRef = useRef(rematchState);
   rematchStateRef.current = rematchState;
 
@@ -187,6 +200,7 @@ export function useP2P(opts: UseP2POptions): P2PApi {
       hostColor: hostColorRef.current,
       sentAt: Date.now(),
       clockPresetId: clockPresetIdRef.current,
+      spectatorCount: roomRef.current?.spectatorCount() ?? 0,
       ...(reset ? { reset: true } : {}),
     };
   }, []);
@@ -222,6 +236,47 @@ export function useP2P(opts: UseP2POptions): P2PApi {
     return true;
   }, []);
 
+  /** Host-only: rewind 1 or 2 plies so the requester gets their turn back, then broadcast. */
+  const applyTakeback = useCallback(
+    (requesterColor: Color) => {
+      if (role !== 'host' || movesRef.current.length === 0) return;
+      const curTurn = chessRef.current.turn();
+      const wantUndo = curTurn === requesterColor ? 2 : 1;
+      const undoCount = Math.min(wantUndo, movesRef.current.length);
+      const keep = movesRef.current.slice(0, movesRef.current.length - undoCount);
+
+      const replay = new Chess();
+      const rebuilt: GradedMove[] = [];
+      for (const item of keep) {
+        const mv = replay.move(item.san);
+        if (!mv) break;
+        rebuilt.push({
+          ply: rebuilt.length + 1,
+          san: mv.san,
+          from: mv.from as Square,
+          to: mv.to as Square,
+          piece: mv.piece,
+          captured: (mv as { captured?: typeof mv.piece }).captured,
+          color: mv.color,
+          fen: replay.fen(),
+          castle: mv.flags.includes('k') || mv.flags.includes('q'),
+          enPassant: mv.flags.includes('e'),
+        });
+      }
+
+      chessRef.current = replay;
+      movesRef.current = rebuilt;
+      setMoves(rebuilt);
+      setFen(replay.fen());
+      setCursor(rebuilt.length);
+      setTakebackState('none');
+      setDrawOfferState('none');
+      clockRef.current.turn(replay.turn());
+      roomRef.current?.sendState(buildAuthState(true));
+    },
+    [role, buildAuthState],
+  );
+
   const finishGame = useCallback(
     (winner: Color | 'draw', reason: string) => {
       if (savedRef.current) return;
@@ -231,6 +286,7 @@ export function useP2P(opts: UseP2POptions): P2PApi {
       setFinished(true);
       setFinishedReason(reason);
       setDrawOfferState('none');
+      setTakebackState('none');
       clockRef.current.stop();
       if (clockSyncRef.current) {
         clockSyncRef.current = { ...clockSyncRef.current, running: false };
@@ -262,6 +318,7 @@ export function useP2P(opts: UseP2POptions): P2PApi {
       setFinished(false);
       setFinishedReason('');
       setDrawOfferState('none');
+      setTakebackState('none');
       setRematchState('none');
       clockRef.current.dispose();
       clockRef.current = new Clock(clockCfgRef.current);
@@ -284,6 +341,10 @@ export function useP2P(opts: UseP2POptions): P2PApi {
   useEffect(() => {
     if (!code) return;
     hadConnectedRef.current = false;
+    isSpectatorRef.current = false;
+    setIsSpectator(false);
+    setSpectatorCount(0);
+
     const room = new Room(code, role, myName, {
       onStatus: (s, detail) => {
         setStatus(s);
@@ -294,6 +355,16 @@ export function useP2P(opts: UseP2POptions): P2PApi {
         }
       },
       onRenamed: setPeer,
+      onSpectatorCount: (count) => {
+        setSpectatorCount(count);
+        if (role === 'host') {
+          room.sendState(buildAuthState(false));
+        }
+      },
+      onSpectatorAssigned: (flag) => {
+        isSpectatorRef.current = flag;
+        setIsSpectator(flag);
+      },
       onPeerJoin: (p) => {
         const wasReconnecting = reconnectTimerRef.current !== null;
         hadConnectedRef.current = true;
@@ -318,6 +389,7 @@ export function useP2P(opts: UseP2POptions): P2PApi {
         setPeer(null);
         setReady(false);
         setDrawOfferState('none');
+        setTakebackState('none');
         setRematchState('none');
         if (hadConnectedRef.current && !finishedRef.current) {
           clockRef.current.pause();
@@ -355,7 +427,13 @@ export function useP2P(opts: UseP2POptions): P2PApi {
       },
       onMoveProposal: (from, to, promotion) => {
         if (role !== 'host') return;
-        if (finishedRef.current || drawOfferStateRef.current !== 'none') return;
+        if (
+          finishedRef.current ||
+          drawOfferStateRef.current !== 'none' ||
+          takebackStateRef.current !== 'none'
+        ) {
+          return;
+        }
         const guestColor: Color = hostColorRef.current === 'w' ? 'b' : 'w';
         if (chessRef.current.turn() !== guestColor) return;
         if (commit(from, to, promotion)) {
@@ -370,12 +448,17 @@ export function useP2P(opts: UseP2POptions): P2PApi {
           setHostColor(state.hostColor);
         }
 
+        if (typeof state.spectatorCount === 'number') {
+          setSpectatorCount(state.spectatorCount);
+        }
+
         if (state.reset) {
           savedRef.current = false;
           finishedRef.current = false;
           setFinished(false);
           setFinishedReason('');
           setDrawOfferState('none');
+          setTakebackState('none');
           setRematchState('none');
         }
 
@@ -457,7 +540,7 @@ export function useP2P(opts: UseP2POptions): P2PApi {
       },
       onResign: () => finishGame(myColorRef.current, '相手が投了しました'),
       onDraw: (action) => {
-        if (finishedRef.current) return;
+        if (finishedRef.current || isSpectatorRef.current) return;
         if (action === 'offer') {
           setDrawOfferState('received');
         } else if (action === 'accept') {
@@ -467,8 +550,21 @@ export function useP2P(opts: UseP2POptions): P2PApi {
           setDrawOfferState('none');
         }
       },
+      onTakeback: (action) => {
+        if (finishedRef.current || isSpectatorRef.current) return;
+        if (action === 'offer') {
+          setTakebackState('received');
+        } else if (action === 'accept') {
+          setTakebackState('none');
+          if (role === 'host') {
+            applyTakeback(hostColorRef.current);
+          }
+        } else if (action === 'decline') {
+          setTakebackState('none');
+        }
+      },
       onRematch: (action) => {
-        if (!finishedRef.current) return;
+        if (!finishedRef.current || isSpectatorRef.current) return;
         if (action === 'offer') {
           setRematchState('received');
         } else if (action === 'accept') {
@@ -554,7 +650,15 @@ export function useP2P(opts: UseP2POptions): P2PApi {
   // --- player actions ----------------------------------------------------
   const onMove = useCallback(
     (from: string, to: string, promotion?: string) => {
-      if (finished || drawOfferState !== 'none' || !ready) return;
+      if (
+        finished ||
+        isSpectator ||
+        drawOfferState !== 'none' ||
+        takebackState !== 'none' ||
+        !ready
+      ) {
+        return;
+      }
       if (role === 'host') {
         if (chessRef.current.turn() !== myColorRef.current) return;
         if (commit(from, to, promotion)) {
@@ -570,7 +674,7 @@ export function useP2P(opts: UseP2POptions): P2PApi {
         if (legal) roomRef.current?.sendMove(from, to, legal.promotion);
       }
     },
-    [finished, drawOfferState, ready, role, fen, commit, buildAuthState],
+    [finished, isSpectator, drawOfferState, takebackState, ready, role, fen, commit, buildAuthState],
   );
 
   const clearUnreadChat = useCallback(() => {
@@ -579,7 +683,7 @@ export function useP2P(opts: UseP2POptions): P2PApi {
 
   const sendChat = useCallback(
     (text: string) => {
-      if (!readyRef.current) return;
+      if (!readyRef.current || isSpectatorRef.current) return;
       const t = sanitizeChat(text);
       if (!t) return;
       roomRef.current?.sendChat(t);
@@ -593,19 +697,28 @@ export function useP2P(opts: UseP2POptions): P2PApi {
   );
 
   const resign = useCallback(() => {
-    if (finishedRef.current) return;
+    if (finishedRef.current || isSpectatorRef.current) return;
     roomRef.current?.sendResign();
     finishGame(myColorRef.current === 'w' ? 'b' : 'w', '投了');
   }, [finishGame]);
 
   const offerDraw = useCallback(() => {
-    if (finishedRef.current || !readyRef.current || drawOfferStateRef.current !== 'none') return;
+    if (
+      finishedRef.current ||
+      !readyRef.current ||
+      isSpectatorRef.current ||
+      drawOfferStateRef.current !== 'none'
+    ) {
+      return;
+    }
     roomRef.current?.sendDraw('offer');
     setDrawOfferState('sent');
   }, []);
 
   const acceptDraw = useCallback(() => {
-    if (finishedRef.current || drawOfferStateRef.current !== 'received') return;
+    if (finishedRef.current || isSpectatorRef.current || drawOfferStateRef.current !== 'received') {
+      return;
+    }
     roomRef.current?.sendDraw('accept');
     setDrawOfferState('none');
     finishGame('draw', '合意');
@@ -618,14 +731,56 @@ export function useP2P(opts: UseP2POptions): P2PApi {
     setDrawOfferState('none');
   }, []);
 
+  const requestTakeback = useCallback(() => {
+    if (
+      finishedRef.current ||
+      !readyRef.current ||
+      isSpectatorRef.current ||
+      takebackStateRef.current !== 'none' ||
+      movesRef.current.length === 0
+    ) {
+      return;
+    }
+    roomRef.current?.sendTakeback('offer');
+    setTakebackState('sent');
+  }, []);
+
+  const acceptTakeback = useCallback(() => {
+    if (finishedRef.current || isSpectatorRef.current || takebackStateRef.current !== 'received') {
+      return;
+    }
+    roomRef.current?.sendTakeback('accept');
+    setTakebackState('none');
+    if (role === 'host') {
+      const guestColor: Color = hostColorRef.current === 'w' ? 'b' : 'w';
+      applyTakeback(guestColor);
+    }
+  }, [role, applyTakeback]);
+
+  const declineTakeback = useCallback(() => {
+    if (takebackStateRef.current === 'received') {
+      roomRef.current?.sendTakeback('decline');
+    }
+    setTakebackState('none');
+  }, []);
+
   const requestRematch = useCallback(() => {
-    if (!finishedRef.current || !readyRef.current || rematchStateRef.current !== 'none') return;
+    if (
+      !finishedRef.current ||
+      !readyRef.current ||
+      isSpectatorRef.current ||
+      rematchStateRef.current !== 'none'
+    ) {
+      return;
+    }
     roomRef.current?.sendRematch('offer');
     setRematchState('sent');
   }, []);
 
   const acceptRematch = useCallback(() => {
-    if (!finishedRef.current || rematchStateRef.current !== 'received') return;
+    if (!finishedRef.current || isSpectatorRef.current || rematchStateRef.current !== 'received') {
+      return;
+    }
     roomRef.current?.sendRematch('accept');
     restartWithOption(true);
   }, [restartWithOption]);
@@ -650,12 +805,18 @@ export function useP2P(opts: UseP2POptions): P2PApi {
     const out: Record<string, string[]> = {};
     const c = new Chess(fen);
     const canMove =
-      c.turn() === myColor && !finished && drawOfferState === 'none' && ready && viewingLatest;
+      !isSpectator &&
+      c.turn() === myColor &&
+      !finished &&
+      drawOfferState === 'none' &&
+      takebackState === 'none' &&
+      ready &&
+      viewingLatest;
     if (canMove) {
       for (const m of c.moves({ verbose: true })) (out[m.from] ??= []).push(m.to);
     }
     return out;
-  }, [fen, myColor, finished, drawOfferState, ready, viewingLatest]);
+  }, [fen, isSpectator, myColor, finished, drawOfferState, takebackState, ready, viewingLatest]);
 
   const lastMove = useMemo(() => {
     if (cursor <= 0) return null;
@@ -667,7 +828,13 @@ export function useP2P(opts: UseP2POptions): P2PApi {
   const liveTurn = useMemo(() => new Chess(fen).turn(), [fen]);
   const inCheck = c.inCheck() ? c.turn() : null;
   const myTurn =
-    liveTurn === myColor && !finished && drawOfferState === 'none' && ready && viewingLatest;
+    !isSpectator &&
+    liveTurn === myColor &&
+    !finished &&
+    drawOfferState === 'none' &&
+    takebackState === 'none' &&
+    ready &&
+    viewingLatest;
 
   const clockRead = useCallback(
     (side: Color): number => {
@@ -701,6 +868,8 @@ export function useP2P(opts: UseP2POptions): P2PApi {
     pingMs,
     myColor,
     hostColor,
+    spectatorCount,
+    isSpectator,
     reconnectSecondsLeft,
     fen,
     displayFen,
@@ -724,6 +893,10 @@ export function useP2P(opts: UseP2POptions): P2PApi {
     acceptDraw,
     declineDraw,
     drawOfferState,
+    requestTakeback,
+    acceptTakeback,
+    declineTakeback,
+    takebackState,
     requestRematch,
     acceptRematch,
     declineRematch,

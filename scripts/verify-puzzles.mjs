@@ -2,10 +2,11 @@
  * Puzzle quality gate.
  *
  * verify-content.mjs proves a puzzle's solution is *legal*. This proves it is
- * also *correct*: it runs Stockfish on every puzzle position and requires that
- * the stored first move matches the engine's best move (same SAN), or - for
- * positions where several moves are equally good - that it is within the
- * tolerance below.
+ * also *correct*: it verifies every multi-move solution step sequentially for
+ * legality and strict SAN equality (mv.san === step), then runs Stockfish on
+ * every puzzle position and requires that the stored first move matches the
+ * engine's best move (same SAN), or - for positions where several moves mate -
+ * that the stored move mates.
  *
  * Run:  npm run verify:puzzles
  */
@@ -85,6 +86,60 @@ try {
 }
 
 for (const p of PUZZLES) {
+  // 1. Validate full solution sequence (single-move or multi-move): every step
+  //    must be legal in sequence and match SAN strictly (mv.san === step).
+  let seqOk = true;
+  if (!Array.isArray(p.solution) || p.solution.length === 0) {
+    problems.push(`${p.id}: empty solution`);
+    continue;
+  }
+  let board;
+  try {
+    board = new Chess(p.fen);
+  } catch (e) {
+    problems.push(`${p.id}: invalid FEN (${e.message})`);
+    continue;
+  }
+  for (let i = 0; i < p.solution.length; i++) {
+    const step = p.solution[i];
+    let mv = null;
+    try {
+      mv = board.move(step);
+    } catch {
+      mv = null;
+    }
+    if (!mv) {
+      problems.push(`${p.id}: illegal move at solution[${i}] "${step}"`);
+      seqOk = false;
+      break;
+    }
+    if (mv.san !== step) {
+      problems.push(`${p.id}: SAN mismatch at solution[${i}] "${step}" !== "${mv.san}"`);
+      seqOk = false;
+      break;
+    }
+  }
+  if (!seqOk) continue;
+
+  for (const alt of p.altSolutions ?? []) {
+    const altBoard = new Chess(p.fen);
+    let mv = null;
+    try {
+      mv = altBoard.move(alt);
+    } catch {
+      mv = null;
+    }
+    if (!mv) {
+      problems.push(`${p.id}: illegal altSolution "${alt}"`);
+      seqOk = false;
+    } else if (mv.san !== alt) {
+      problems.push(`${p.id}: altSolution SAN mismatch "${alt}" !== "${mv.san}"`);
+      seqOk = false;
+    }
+  }
+  if (!seqOk) continue;
+
+  // 2. Verify the opening move against Stockfish.
   let bestSan = '';
   try {
     const best = await search(engine, p.fen);
@@ -99,7 +154,8 @@ for (const p of PUZZLES) {
   const stored = p.solution[0];
   const allowed = [stored, ...(p.altSolutions ?? [])];
   if (allowed.includes(bestSan)) {
-    console.log(`[verify:puzzles] ${p.id} OK (${bestSan})`);
+    const lineTag = p.solution.length > 1 ? ` [${p.solution.length} plies]` : '';
+    console.log(`[verify:puzzles] ${p.id} OK (${bestSan})${lineTag}`);
     continue;
   }
 
